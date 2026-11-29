@@ -16077,7 +16077,9 @@ async function rwT3Schritt(env) {
     } catch (e) { erg.liveFehler = String(e && e.message || e); }
   }
   // 2) Historie nachladen: je Schritt bis zu 3 Coins (CoinGecko-Limit schonen)
-  const offen = await db.prepare('SELECT id FROM t3_status WHERE fertig = 0 AND versuche < 6 ORDER BY versuche, at LIMIT 3').all();
+  // 29.11.2026: Coins mit 6 Fehlversuchen nicht mehr fuer immer aufgeben, sondern alle 6 h erneut versuchen
+  // (sonst bleibt die Historie bei CoinGecko-Limits dauerhaft unvollstaendig -> "Not enough data").
+  const offen = await db.prepare('SELECT id FROM t3_status WHERE fertig = 0 AND (versuche < 6 OR at < ?) ORDER BY versuche, at LIMIT 3').bind(jetzt - 6 * 3600e3).all();
   for (const row of (offen && offen.results) || []) {
     try {
       const j = await rwT3Cg(env, `/coins/${encodeURIComponent(row.id)}/market_chart?vs_currency=usd&days=365&interval=daily`);
@@ -16094,6 +16096,7 @@ async function rwT3Schritt(env) {
     } catch (e) {
       await db.prepare('UPDATE t3_status SET versuche = versuche + 1, at = ? WHERE id = ?').bind(jetzt, row.id).run();
       erg.historieFehler = String(e && e.message || e);
+      try { await rwT3Meta(db, 'fehler', JSON.stringify({ at: jetzt, id: row.id, fehler: erg.historieFehler })); } catch (e2) {}
       if (/CG_429/.test(erg.historieFehler)) break;
     }
     await new Promise(r => setTimeout(r, 1500));
@@ -16124,7 +16127,8 @@ async function rwT3Abruf(request, env, ctx, url) {
     tage.push([Date.parse(x.tag + 'T00:00:00Z'), v, x.n]);
   }
   const fertig = stand && stand.gesamt > 0 && stand.fertig >= stand.gesamt;
-  const body = JSON.stringify({ quote: q, tage, mitglieder: stand ? stand.gesamt : 0, mitHistorie: stand ? stand.fertig || 0 : 0, vollstaendig: !!fertig });
+  let letzterFehler = null; try { letzterFehler = JSON.parse((await rwT3Meta(db, 'fehler')) || 'null'); } catch (e) {}
+  const body = JSON.stringify({ quote: q, tage, mitglieder: stand ? stand.gesamt : 0, mitHistorie: stand ? stand.fertig || 0 : 0, vollstaendig: !!fertig, letzterFehler, coingeckoKey: !!env.COINGECKO_KEY });
   if (fertig) { try { ctx.waitUntil(cache.put(ck, new Response(body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=600' } }))); } catch (e) {} }
   return new Response(body, { status: 200, headers: { ...cors, 'Cache-Control': fertig ? 'public, max-age=600' : 'no-store' } });
 }
