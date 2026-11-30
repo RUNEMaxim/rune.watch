@@ -198,7 +198,36 @@ async function handleBonderZahl(request, env) {
   }
   const v = { bonder: set.size, at: Date.now() };
   BONDER_CACHE = { at: Date.now(), v };
+  try { await rwBonderWocheMerken(env, set.size); } catch (e) {}
+  try { v.woche = await rwBonderWocheLesen(env); } catch (e) {}
   return json(v, env);
+}
+// 30.11.2026 (gewuenscht: Bonder im Wochenreport mit Prozent): Stand zum Wochenschluss = erster Wert ab Montag 00:00 UTC.
+const rwMontagKey = (ms) => { const d = new Date(ms); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - (d.getUTCDay() + 6) % 7)).toISOString().slice(0, 10); };
+let RW_BONDER_WOCHE_OK = '';
+async function rwBonderWocheMerken(env, zahl) {
+  if (!env.DB || !(zahl > 0)) return;
+  const k = rwMontagKey(Date.now());
+  if (RW_BONDER_WOCHE_OK === k) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS bonder_woche (woche TEXT PRIMARY KEY, bonder INTEGER, at INTEGER)').run();
+  await env.DB.prepare('INSERT OR IGNORE INTO bonder_woche (woche, bonder, at) VALUES (?, ?, ?)').bind(k, zahl, Date.now()).run();
+  RW_BONDER_WOCHE_OK = k;
+}
+async function rwBonderWocheLesen(env) {
+  if (!env.DB) return null;
+  const k = rwMontagKey(Date.now()), kv = rwMontagKey(Date.now() - 7 * 864e5);
+  const r = await env.DB.prepare('SELECT woche, bonder FROM bonder_woche WHERE woche IN (?, ?)').bind(k, kv).all();
+  const m = {}; for (const z of ((r && r.results) || [])) m[z.woche] = Number(z.bonder) || null;
+  return { schluss: m[k] || null, vorher: m[kv] || null };
+}
+async function rwBonderWocheSchritt(env) {
+  const k = rwMontagKey(Date.now());
+  if (RW_BONDER_WOCHE_OK === k || !env.DB) return;
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS bonder_woche (woche TEXT PRIMARY KEY, bonder INTEGER, at INTEGER)').run();
+  const da = await env.DB.prepare('SELECT bonder FROM bonder_woche WHERE woche = ?').bind(k).first();
+  if (da) { RW_BONDER_WOCHE_OK = k; return; }
+  BONDER_CACHE = { at: 0, v: null };
+  await handleBonderZahl(new Request('https://x/bonder-zahl'), env);
 }
 
 // KURZLINK ZU EINER NODE (gewuenscht: "den Link schoener machen"): runewatch.org/n/<name-oder-adressende>
@@ -16074,7 +16103,10 @@ async function rwT3Schritt(env) {
       if (st.length) await db.batch(st);
       await rwT3Meta(db, 'live_at', jetzt);
       erg.live = true; erg.mitglieder = mitglieder.length;
-    } catch (e) { erg.liveFehler = String(e && e.message || e); }
+    } catch (e) {
+      erg.liveFehler = String(e && e.message || e);
+      try { await rwT3Meta(db, 'fehler', JSON.stringify({ at: jetzt, id: 'top100', fehler: erg.liveFehler })); } catch (e2) {}
+    }
   }
   // 2) Historie nachladen: je Schritt bis zu 3 Coins (CoinGecko-Limit schonen)
   // 29.11.2026: Coins mit 6 Fehlversuchen nicht mehr fuer immer aufgeben, sondern alle 6 h erneut versuchen
@@ -16258,6 +16290,7 @@ export default {
     if (typeof RW_HAUPT.scheduled === 'function') haupt = await RW_HAUPT.scheduled.call(RW_HAUPT, event, env, ctx);
     const min = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
     try { ctx.waitUntil(rwVolSchritt(env).catch(() => {})); } catch (e) {}
+    try { ctx.waitUntil(rwBonderWocheSchritt(env).catch(() => {})); } catch (e) {}
     if (min > 90 && min < 1430) { try { ctx.waitUntil(rwT3Schritt(env).catch(() => {})); } catch (e) {} }
     return haupt;
   },
