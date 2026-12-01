@@ -200,11 +200,30 @@ async function handleBonderZahl(request, env) {
   BONDER_CACHE = { at: Date.now(), v };
   try { await rwBonderWocheMerken(env, set.size); } catch (e) {}
   try { v.woche = await rwBonderWocheLesen(env); } catch (e) {}
+  try { v.monat = await rwBonderMonatLesen(env); } catch (e) {}
   return json(v, env);
+}
+// 01.12.2026 (gewuenscht: Monatsreport): Bonder zum Monatsschluss = Stand am 1. des Monats 00:00 UTC (Archiv-Blockhoehe)
+async function rwBonderMonatLesen(env) {
+  if (!env.DB) return null;
+  const d = new Date();
+  const k = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1)).toISOString().slice(0, 10);
+  const kv = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1)).toISOString().slice(0, 10);
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS bonder_woche (woche TEXT PRIMARY KEY, bonder INTEGER, at INTEGER)').run();
+  const r = await env.DB.prepare('SELECT woche, bonder FROM bonder_woche WHERE woche IN (?, ?)').bind(k, kv).all();
+  const m = {};
+  for (const z of ((r && r.results) || [])) m[z.woche] = Number(z.bonder) || null;
+  for (const w of [k, kv]) {
+    if (m[w] || RW_BONDER_ARCHIV_VERSUCHT.has('M' + w)) continue;
+    RW_BONDER_ARCHIV_VERSUCHT.add('M' + w);
+    try { const a = await rwBonderZahlBei(env, w); if (a) m[w] = a; } catch (e) {}
+  }
+  return { schluss: m[k] || null, vorher: m[kv] || null };
 }
 // 30.11.2026 (gewuenscht: Bonder im Wochenreport mit Prozent): Stand zum Wochenschluss = erster Wert ab Montag 00:00 UTC.
 const rwMontagKey = (ms) => { const d = new Date(ms); return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - (d.getUTCDay() + 6) % 7)).toISOString().slice(0, 10); };
 let RW_BONDER_WOCHE_OK = '';
+const RW_BONDER_ARCHIV_VERSUCHT = new Set();
 async function rwBonderWocheMerken(env, zahl) {
   if (!env.DB || !(zahl > 0)) return;
   const k = rwMontagKey(Date.now());
@@ -216,9 +235,30 @@ async function rwBonderWocheMerken(env, zahl) {
 async function rwBonderWocheLesen(env) {
   if (!env.DB) return null;
   const k = rwMontagKey(Date.now()), kv = rwMontagKey(Date.now() - 7 * 864e5);
-  const r = await env.DB.prepare('SELECT woche, bonder FROM bonder_woche WHERE woche IN (?, ?)').bind(k, kv).all();
-  const m = {}; for (const z of ((r && r.results) || [])) m[z.woche] = Number(z.bonder) || null;
+  const r = await env.DB.prepare('SELECT woche, bonder, at FROM bonder_woche WHERE woche IN (?, ?)').bind(k, kv).all();
+  const m = {}, spaet = {};
+  for (const z of ((r && r.results) || [])) { m[z.woche] = Number(z.bonder) || null; spaet[z.woche] = Number(z.at) - Date.parse(z.woche + 'T00:00:00Z') > 2 * 36e5; }
+  // fehlende (oder erst Stunden nach Wochenschluss gemerkte) Wochen aus dem Archiv: Blockhoehe von Montag 00:00 UTC
+  // (Tagesgrenzen-Tabelle), Nodes bei dieser Hoehe
+  for (const w of [k, kv]) {
+    if (m[w] && !spaet[w]) continue;
+    if (m[w] && RW_BONDER_ARCHIV_VERSUCHT.has(w)) continue;
+    RW_BONDER_ARCHIV_VERSUCHT.add(w);
+    try { const a = await rwBonderZahlBei(env, w); if (a) m[w] = a; } catch (e) {}
+  }
   return { schluss: m[k] || null, vorher: m[kv] || null };
+}
+async function rwBonderZahlBei(env, tag) {
+  const g = await env.DB.prepare('SELECT h, ms FROM rw_tag_grenze WHERE tag = ?').bind(tag).first().catch(() => null);
+  if (!g || !(Number(g.h) > 0)) return null;
+  const nodes = await fetchNodesAtHeight(Number(g.h));
+  const set = new Set();
+  for (const n of nodes) for (const pr of ((n.bond_providers && n.bond_providers.providers) || [])) {
+    const a = String(pr.bond_address || '').toLowerCase(); if (a) set.add(a);
+  }
+  if (!set.size) return null;
+  await env.DB.prepare('INSERT OR REPLACE INTO bonder_woche (woche, bonder, at) VALUES (?, ?, ?)').bind(tag, set.size, Number(g.ms) || Date.now()).run();
+  return set.size;
 }
 async function rwBonderWocheSchritt(env) {
   const k = rwMontagKey(Date.now());
