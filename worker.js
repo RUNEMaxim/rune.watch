@@ -2977,7 +2977,7 @@ async function handleStats(request, env, ctx) {
     const [a1, a30, tage, seit] = await Promise.all([
       env.DB.prepare(`SELECT COALESCE(SUM(aktiv),0) AS a, COALESCE(SUM(passiv),0) AS p, COUNT(DISTINCT CASE WHEN aktiv > 0 THEN address END) AS na FROM sync_activity_art WHERE day >= ?${exclArt}`).bind(day1, ...excl).first(),
       env.DB.prepare(`SELECT COALESCE(SUM(aktiv),0) AS a, COALESCE(SUM(passiv),0) AS p, COUNT(DISTINCT CASE WHEN aktiv > 0 THEN address END) AS na FROM sync_activity_art WHERE day >= ?${exclArt}`).bind(day30, ...excl).first(),
-      env.DB.prepare(`SELECT SUM(CASE WHEN d >= 2 THEN 1 ELSE 0 END) AS n2, SUM(CASE WHEN d >= 5 THEN 1 ELSE 0 END) AS n5, SUM(CASE WHEN d >= 10 THEN 1 ELSE 0 END) AS n10, COUNT(*) AS n1
+      env.DB.prepare(`SELECT SUM(CASE WHEN d >= 2 THEN 1 ELSE 0 END) AS n2, SUM(CASE WHEN d >= 3 THEN 1 ELSE 0 END) AS n3, SUM(CASE WHEN d >= 5 THEN 1 ELSE 0 END) AS n5, SUM(CASE WHEN d >= 10 THEN 1 ELSE 0 END) AS n10, SUM(CASE WHEN d >= 30 THEN 1 ELSE 0 END) AS n30, COUNT(*) AS n1
         FROM (SELECT address, COUNT(*) AS d FROM sync_activity_art WHERE aktiv > 0${exclArt} GROUP BY address)`).bind(...excl).first(),
       env.DB.prepare('SELECT MIN(day) AS d FROM sync_activity_art').first(),
     ]);
@@ -3329,22 +3329,12 @@ async function handleStats(request, env, ctx) {
           </div>`;
         })()}
         <div class="sec">Engagement</div>
-        <div class="tile wide">
-          <div class="tile-label" style="margin-top:0; margin-bottom:12px;">Usage depth (all time)</div>
-          ${stats.engagementDepth.map(row => `
-            <div class="depth-row">
-              <div class="depth-label">≥ ${row.minDays} days</div>
-              <div class="depth-bar-track">
-                <div class="depth-bar-fill" id="v-depth-bar-${row.minDays}" style="width:${row.pct == null ? 0 : row.pct}%"></div>
-              </div>
-              <div class="depth-pct" id="v-depth-pct-${row.minDays}">${row.pct == null ? '—' : row.pct + '%'}</div>
-              <div class="depth-count" id="v-depth-count-${row.minDays}">(${row.count})</div>
-            </div>`).join('')}
-          <div class="tile-hint" style="margin-top:8px;">Share of all <span id="v-depth-base">${stats.depthBase}</span> addresses that synced on at least X separate days.</div>
-        </div>
+        <!-- 01.12.2026: Karte "Usage depth" mit "Active days per address" zusammengelegt (gleiche Frage, doppelt) -->
         ${(() => {
           const ap = stats.aktivPassiv;
-          if (!ap || !ap.seit) return `<div class="tile wide"><div class="tile-label" style="margin-top:0;">Active vs. passive syncs</div><div class="tile-hint" style="margin-top:6px;">Recording starts with the next app version (needs ?a=1/0 from the app).</div></div>`;
+          const alle = {}; for (const r of (stats.engagementDepth || [])) alle[r.minDays] = r.count;
+          alle[1] = stats.depthBase;
+          if (!ap || !ap.seit) return `<div class="tile wide"><div class="tile-label" style="margin-top:0;">Days per address</div>${[1, 2, 3, 10, 30].map(d => `<div class="depth-row"><div class="depth-label">≥ ${d} days</div><div class="depth-bar-track"><div class="depth-bar-fill" style="width:${alle[1] ? Math.round((alle[d] || 0) / alle[1] * 100) : 0}%"></div></div><div class="depth-pct">${alle[d] ?? '—'}</div><div class="depth-count"></div></div>`).join('')}</div>`;
           const quote = (a, p) => (a + p) > 0 ? Math.round(a / (a + p) * 1000) / 10 + '%' : '—';
           const t = ap.aktiveTage || {};
           return `<div class="tile wide">
@@ -3354,8 +3344,9 @@ async function handleStats(request, env, ctx) {
               <div><div class="tile-value" style="font-size:26px;">${ap.h24.na}</div><div class="tile-hint">addresses with an active sync, 24h</div></div>
               <div><div class="tile-value" style="font-size:26px;">${ap.d30.na}</div><div class="tile-hint">addresses with an active sync, 30d</div></div>
             </div>
-            <div class="tile-label" style="margin:14px 0 8px;">Active days per address</div>
-            ${[['1', t.n1], ['2', t.n2], ['5', t.n5], ['10', t.n10]].map(([d, n]) => `<div class="depth-row"><div class="depth-label">≥ ${d} days</div><div class="depth-bar-track"><div class="depth-bar-fill" style="width:${t.n1 ? Math.round((n || 0) / t.n1 * 100) : 0}%"></div></div><div class="depth-pct">${n || 0}</div><div class="depth-count"></div></div>`).join('')}
+            <div class="tile-label" style="margin:14px 0 8px; display:flex; justify-content:space-between;"><span>Days per address</span><span style="opacity:.6; font-weight:500;">active · <span style="opacity:.7">all syncs</span></span></div>
+            ${[1, 2, 3, 10, 30].map(d => { const n = t['n' + d]; return `<div class="depth-row"><div class="depth-label">≥ ${d} days</div><div class="depth-bar-track"><div class="depth-bar-fill" style="width:${t.n1 ? Math.round((n || 0) / t.n1 * 100) : 0}%"></div></div><div class="depth-pct">${n || 0}</div><div class="depth-count" style="opacity:.45">${alle[d] ?? ''}</div></div>`; }).join('')}
+            <div class="tile-hint" style="margin-top:8px;">Active = days the app was really used (since ${deDate(ap.seit)}). All syncs = every day with a sync incl. background, all time (${stats.depthBase} addresses).</div>
             <details><summary>What is active / passive?</summary><div class="lang">Active = the user did something on a visible page within 5 minutes before the sync. Passive = tab open in the background, timers. Real power users have many active days.</div></details>
           </div>`;
         })()}
