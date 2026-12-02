@@ -8999,7 +8999,24 @@ async function offeneAbstimmungen(env, nodesVorab, frisch) {
   if (gesehenNeu || ersterLauf) await pushStateSet(env, 'abstGesehen', JSON.stringify(gesehen)).catch(() => {});
   // Diagnose fuer die App: greift der Altlasten-Filter (Archiv-Vergleich)?
   let filterFehler = null; if (!(alt && alt.sets)) { try { const f = JSON.parse((await pushState(env, 'abstAlt30Fehler')) || 'null'); filterFehler = f ? f.fehler : 'noch kein Archiv-Stand'; } catch (e) { filterFehler = 'unbekannt'; } }
-  const erg = { t: Date.now(), aktiv: aktiv.length, noetig, liste: liste.slice(0, 20), angenommen: angenommen.slice(0, 30), upgrades,
+  // VERSIONS-UPGRADE MIT NODE-LISTE (gewuenscht 02.12.2026: "in Votes auch Upgrades mit der Node-Auflistung")
+  let versionUpgrade = null;
+  try {
+    const vz = s => String(s || '').replace(/^v/, '').split('.').map(x => parseInt(x, 10) || 0);
+    const cmp = (a, b) => { const x = vz(a), y = vz(b); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; };
+    const akt = (Array.isArray(nodes) ? nodes : []).filter(n => n && n.status === 'Active' && n.version);
+    if (akt.length) {
+      const hoch = akt.reduce((m, n) => (cmp(n.version, m) > 0 ? n.version : m), akt[0].version);
+      const tief = akt.reduce((m, n) => (cmp(n.version, m) < 0 ? n.version : m), akt[0].version);
+      if (cmp(hoch, tief) > 0) {
+        const auf = akt.filter(n => cmp(n.version, hoch) >= 0), offen = akt.filter(n => cmp(n.version, hoch) < 0);
+        versionUpgrade = { version: String(hoch).replace(/^v/, ''), auf: auf.length, aktiv: akt.length, noetig: Math.ceil(akt.length * 2 / 3),
+          offen: offen.map(n => ({ a: String(n.node_address), v: String(n.version).replace(/^v/, '') })),
+          fertig: auf.map(n => String(n.node_address)) };
+      }
+    }
+  } catch (e) {}
+  const erg = { t: Date.now(), aktiv: aktiv.length, noetig, liste: liste.slice(0, 20), angenommen: angenommen.slice(0, 30), upgrades, versionUpgrade,
     filter: { archiv: !!(alt && alt.sets), seitHoehe: alt && alt.h || null, fehler: filterFehler, mitschrift: true } };
   try { await pushStateSet(env, 'abstCache', JSON.stringify(erg)); } catch (e) {}
   return erg;
@@ -9205,7 +9222,7 @@ async function netzZustand(env) {
   // Offene Abstimmungen ab der Haelfte der noetigen Stimmen
   let abst = [], abstN = null;
   // abstN = Zahl ALLER offenen Abstimmungen wie in der Liste (gemeldet 18.11.2026: Kachel zeigte 5, Liste mehr)
-  try { const o = env ? await offeneAbstimmungen(env, N, false) : null; abstN = o && Array.isArray(o.liste) ? o.liste.length + (Array.isArray(o.upgrades) ? o.upgrades.length : 0) : null; abst =((o && o.liste) || []).filter(x => x.stimmen >= x.noetig / 2).slice(0, 5).map(x => ({ key: x.key, wert: x.wert, stimmen: x.stimmen, noetig: x.noetig })); } catch (e) {}
+  try { const o = env ? await offeneAbstimmungen(env, N, false) : null; abstN = o && Array.isArray(o.liste) ? o.liste.length + (Array.isArray(o.upgrades) ? o.upgrades.length : 0) + (o.versionUpgrade ? 1 : 0) : null; abst =((o && o.liste) || []).filter(x => x.stimmen >= x.noetig / 2).slice(0, 5).map(x => ({ key: x.key, wert: x.wert, stimmen: x.stimmen, noetig: x.noetig })); } catch (e) {}
   const mimirWerte = {};
   for (const [k, w] of Object.entries(mimir)) if (!/^HALT|^SOLVENCYHALT|^PAUSE|SUPPLY/i.test(k)) mimirWerte[k] = w; // SUPPLY aendert sich laufend (Burn)
   // aktivIds: Kurzkennungen der aktiven Nodes -- fuer "Churn abgeschlossen: X rein, Y raus"
