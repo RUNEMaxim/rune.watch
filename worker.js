@@ -10748,7 +10748,66 @@ async function rwBotKerzen(sym, iv, anzahl) {
   const jetzt = Date.now();
   return alle.filter(x => x.schluss < jetzt).slice(-anzahl);
 }
-function rwBotMerkmale(k, h, abIndex) {
+function rwBotMerkmale(k, h, abIndex) { return rwBotZusatz(k, rwBotMerkmaleBasis(k, h, abIndex)); }
+function rwBotZusatz(k, rows) {
+  // 02.12.2026 (gewuenscht: "den Bot befuettern, damit er genauer wird"): zusaetzliche Merkmale. Der Bot uebernimmt eine
+  // daraus gebildete Situation nur, wenn sie im Training verlaesslich besser ist (100+ Faelle, z >= 2, mehrere Coins, beide Zeithaelften).
+  // chop/adx: Seitwaerts vs. Trend · wesw/pwsw: Wochenend-/Vorwochen-Tief kurz unterschritten und zurueckerobert (+1) bzw.
+  // Hoch ueberschritten und wieder darunter (-1) · mo: Monatseroeffnung zurueckerobert (+1) / verloren (-1) · fibr: Ruecklauf im
+  // 30-Kerzen-Schwung (+ = Ruecksetzer im Aufschwung, - = Erholung im Abschwung) · eqsw: gleiche Tiefs/Hochs (Liquiditaet) abgeholt.
+  // WICHTIG: steht 1:1 auch in app.js.
+  try {
+    const n = k.length; if (n < 60 || !rows || !rows.length) return rows;
+    const D = 864e5, bar = k[n - 1].date - k[n - 2].date, hi = k.map(x => +x.high), lo = k.map(x => +x.low), c = k.map(x => +x.close);
+    const rund = (x, st) => x == null || !isFinite(x) ? null : Math.round(x * st) / st;
+    const P = 14, atr = new Array(n).fill(null), adx = new Array(n).fill(null), chop = new Array(n).fill(null), tr = new Array(n).fill(0);
+    let a = 0, pd = 0, nd = 0, ad = 0, cnt = 0;
+    for (let i = 1; i < n; i++) {
+      tr[i] = Math.max(hi[i] - lo[i], Math.abs(hi[i] - c[i - 1]), Math.abs(lo[i] - c[i - 1]));
+      const up = hi[i] - hi[i - 1], dn = lo[i - 1] - lo[i], p = up > dn && up > 0 ? up : 0, m = dn > up && dn > 0 ? dn : 0;
+      if (i <= P) { a += tr[i] / P; pd += p / P; nd += m / P; continue; }
+      a = a - a / P + tr[i] / P; pd = pd - pd / P + p / P; nd = nd - nd / P + m / P;
+      const pdi = a > 0 ? 100 * pd / a : 0, ndi = a > 0 ? 100 * nd / a : 0, dx = pdi + ndi > 0 ? 100 * Math.abs(pdi - ndi) / (pdi + ndi) : 0;
+      cnt++; ad = cnt <= P ? ad + dx / P : ad - ad / P + dx / P; if (cnt >= P) adx[i] = ad; atr[i] = a;
+      let s = 0, mx = -Infinity, mn = Infinity; for (let j = i - P + 1; j <= i; j++) { s += tr[j]; mx = Math.max(mx, hi[j]); mn = Math.min(mn, lo[j]); }
+      chop[i] = mx > mn ? 100 * Math.log10(s / (mx - mn)) / Math.log10(P) : null;
+    }
+    const kurz = bar > 0 && bar <= D + 1;
+    const wk = t => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - ((d.getUTCDay() + 6) % 7) * D; };
+    const mon = t => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); };
+    const WE = new Map(), WO = new Map(), MO = new Map();
+    if (kurz) for (let i = 0; i < n; i++) {
+      const t = k[i].date, w = wk(t), wd = new Date(t).getUTCDay();
+      const o = WO.get(w) || { h: -Infinity, l: Infinity }; o.h = Math.max(o.h, hi[i]); o.l = Math.min(o.l, lo[i]); WO.set(w, o);
+      if (wd === 6 || wd === 0) { const nw = w + 7 * D, e = WE.get(nw) || { h: -Infinity, l: Infinity }; e.h = Math.max(e.h, hi[i]); e.l = Math.min(e.l, lo[i]); WE.set(nw, e); }
+      const m = mon(t); if (!MO.has(m)) MO.set(m, k[i].open != null ? +k[i].open : i > 0 ? c[i - 1] : c[i]);
+    }
+    const idx = new Map(); for (let i = 0; i < n; i++) idx.set(k[i].date, i);
+    for (const r of rows) {
+      const i = idx.get(r.at); if (i == null || i < 45) continue;
+      r.chop = rund(chop[i], 10); r.adx = rund(adx[i], 10);
+      if (kurz) {
+        const t = k[i].date, w = wk(t), wd = new Date(t).getUTCDay(), we = WE.get(w), pw = WO.get(w - 7 * D), mo = MO.get(mon(t));
+        const sw = lv => lv && isFinite(lv.l) ? (lo[i] < lv.l && c[i] > lv.l ? 1 : hi[i] > lv.h && c[i] < lv.h ? -1 : 0) : null;
+        r.wesw = wd >= 1 && wd <= 5 ? sw(we) : null; r.pwsw = sw(pw);
+        r.mo = mo != null ? (c[i - 1] < mo && c[i] > mo ? 1 : c[i - 1] > mo && c[i] < mo ? -1 : 0) : null;
+      } else { r.wesw = null; r.pwsw = null; r.mo = null; }
+      let mx = -Infinity, mxI = -1, mn = Infinity, mnI = -1;
+      for (let j = i - 30; j < i; j++) { if (hi[j] > mx) { mx = hi[j]; mxI = j; } if (lo[j] < mn) { mn = lo[j]; mnI = j; } }
+      r.fibr = mx > mn ? rund(mnI < mxI ? (mx - c[i]) / (mx - mn) : -(c[i] - mn) / (mx - mn), 1000) : null;
+      const tol = (atr[i] || 0) * 0.15, L = [], H = []; let lev = null, levH = null;
+      for (let j = Math.max(2, i - 40); j < i - 2; j++) {
+        if (lo[j] <= lo[j - 1] && lo[j] <= lo[j - 2] && lo[j] <= lo[j + 1] && lo[j] <= lo[j + 2]) L.push(lo[j]);
+        if (hi[j] >= hi[j - 1] && hi[j] >= hi[j - 2] && hi[j] >= hi[j + 1] && hi[j] >= hi[j + 2]) H.push(hi[j]);
+      }
+      for (let x = 0; x < L.length && lev == null; x++) for (let y = x + 1; y < L.length; y++) if (Math.abs(L[x] - L[y]) <= tol) { lev = Math.min(L[x], L[y]); break; }
+      for (let x = 0; x < H.length && levH == null; x++) for (let y = x + 1; y < H.length; y++) if (Math.abs(H[x] - H[y]) <= tol) { levH = Math.max(H[x], H[y]); break; }
+      r.eqsw = lev != null && lo[i] < lev && c[i] > lev ? 1 : levH != null && hi[i] > levH && c[i] < levH ? -1 : (lev != null || levH != null ? 0 : null);
+    }
+  } catch (e) {}
+  return rows;
+}
+function rwBotMerkmaleBasis(k, h, abIndex) {
   // WICHTIG: diese Funktion steht 1:1 auch in app.js (Bot-Markierungen) -- bei Aenderungen beide anpassen.
   const n = k.length, c = k.map(x => x.close), v = k.map(x => x.volume || 0);
   const pre = [0], preV = [0]; for (let i = 0; i < n; i++) { pre.push(pre[i] + c[i]); preV.push(preV[i] + v[i]); }
@@ -10800,8 +10859,8 @@ function rwBotMerkmale(k, h, abIndex) {
   return rows;
 }
 const RW_BOT_SPALTEN = ['coin', 'ebene', 'at', 'open', 'high', 'low', 'close', 'volume', 'phase', 'rsi', 'bbpos', 'mom6', 'mom30', 'dist200', 'slope200', 'volr', 'atrp',
-  'tief30', 'hoch30', 'serie', 'dochtu', 'dochto', 'bbwpct', 'divbull', 'divbear', 'atrv', 'ret'];
-const RW_BOT_NEUE_SPALTEN = ['open REAL', 'high REAL', 'low REAL', 'volume REAL', 'tief30 INTEGER', 'hoch30 INTEGER', 'serie INTEGER', 'dochtu REAL', 'dochto REAL', 'bbwpct REAL', 'divbull INTEGER', 'divbear INTEGER', 'atrv REAL'];
+  'tief30', 'hoch30', 'serie', 'dochtu', 'dochto', 'bbwpct', 'divbull', 'divbear', 'atrv', 'chop', 'adx', 'wesw', 'pwsw', 'mo', 'fibr', 'eqsw', 'ret'];
+const RW_BOT_NEUE_SPALTEN = ['open REAL', 'high REAL', 'low REAL', 'volume REAL', 'tief30 INTEGER', 'hoch30 INTEGER', 'serie INTEGER', 'dochtu REAL', 'dochto REAL', 'bbwpct REAL', 'divbull INTEGER', 'divbear INTEGER', 'atrv REAL', 'chop REAL', 'adx REAL', 'wesw INTEGER', 'pwsw INTEGER', 'mo INTEGER', 'fibr REAL', 'eqsw INTEGER'];
 async function rwBotSchreiben(env, coin, iv, rows, ersetzen) {
   const proZeile = RW_BOT_SPALTEN.length, jeStmt = Math.floor(99 / proZeile); // D1: max. ~100 Parameter je Abfrage
   const stmts = [];
@@ -10831,7 +10890,7 @@ async function botSammler(env) {
     const st = status.get('hist:' + coin + ':' + iv);
     if (st === 'fertig-kurz' && !(env.CRYPTOCOMPARE_API_KEY)) continue;
     // mit der aktuellen Laenge schon einmal geladen -> nicht endlos wiederholen (Coins mit kurzer Historie)
-    if (st === 'fertig:' + RW_BOT_EBENEN[iv].hist) continue;
+    if (st === 'fertig:' + RW_BOT_EBENEN[iv].hist + ':v3') continue; // v3 (02.12.2026): neue Merkmale -> Historie einmal neu berechnen
     if (st === 'fertig') {
       // Historie kuerzer als die Haelfte der Soll-Laenge -> nachladen. Ohne CryptoCompare-Schluessel geht das ueber
       // Binance (data-api.binance.vision, blaettert in 1000er-Schritten zurueck); landet es nur bei Kraken, wird
@@ -10842,9 +10901,9 @@ async function botSammler(env) {
     rwLetzteQuelle = null;
     const k = await rwBotKerzen(coin, iv, RW_BOT_EBENEN[iv].hist);
     const rows = rwBotMerkmale(k, RW_BOT_EBENEN[iv].h, 0);
-    await rwBotSchreiben(env, coin, iv, rows);
+    await rwBotSchreiben(env, coin, iv, rows, true); // ersetzen: alte Faelle bekommen die neuen Merkmale
     const kurz = rwLetzteQuelle === 'kraken';
-    await env.DB.prepare('INSERT OR REPLACE INTO bot_status (k, v) VALUES (?, ?)').bind('hist:' + coin + ':' + iv, kurz ? 'fertig-kurz' : 'fertig:' + RW_BOT_EBENEN[iv].hist).run();
+    await env.DB.prepare('INSERT OR REPLACE INTO bot_status (k, v) VALUES (?, ?)').bind('hist:' + coin + ':' + iv, kurz ? 'fertig-kurz' : 'fertig:' + RW_BOT_EBENEN[iv].hist + ':v3').run();
     return { historie: coin + ' ' + iv, faelle: rows.length, quelle: rwLetzteQuelle };
   }
   // 2) Laufend: neue Kerzen anhaengen, offene Ergebnisse nachtragen
@@ -10996,12 +11055,22 @@ const RW_SITUATIONEN = {
   atrSprung: r => r.atrv != null && r.atrv > 1.8,
   tiefHammerVol: r => r.tief30 === 1 && r.dochtu > 0.5 && r.volr > 1.5,
   hochSternVol: r => r.hoch30 === 1 && r.dochto > 0.5 && r.volr > 1.5,
+  // ---- 02.12.2026: Range/Trend, Marken, Fib-Zonen, Liquiditaet ----
+  seitwaerts: r => r.chop != null && r.adx != null && (r.chop > 61.8 || r.adx < 18),
+  trendStark: r => r.adx != null && r.adx > 25,
+  bbUntenRange: r => r.bbpos != null && r.bbpos < -1 && r.chop != null && (r.chop > 61.8 || r.adx < 18),
+  bbObenRange: r => r.bbpos != null && r.bbpos > 1 && r.chop != null && (r.chop > 61.8 || r.adx < 18),
+  weSweepTief: r => r.wesw === 1, weSweepHoch: r => r.wesw === -1, pwSweepTief: r => r.pwsw === 1, pwSweepHoch: r => r.pwsw === -1,
+  moZurueck: r => r.mo === 1, moVerloren: r => r.mo === -1,
+  silberAuf: r => r.fibr != null && r.fibr >= 0.382 && r.fibr <= 0.415, silberAb: r => r.fibr != null && r.fibr <= -0.382 && r.fibr >= -0.415,
+  goldAuf: r => r.fibr != null && r.fibr >= 0.618 && r.fibr <= 0.65, goldAb: r => r.fibr != null && r.fibr <= -0.618 && r.fibr >= -0.65,
+  liqTief: r => r.eqsw === 1, liqHoch: r => r.eqsw === -1,
 };
 const RW_KERZE_MS = { '4h': 4 * 3600e3, '1d': 864e5, '1w': 7 * 864e5 };
 async function botSignaleLernen(env, iv) {
   const H = RW_BOT_EBENEN[iv].h;
   await botSammlerTabellen(env);
-  const alle = ((await env.DB.prepare('SELECT coin, at, close, phase, rsi, bbpos, mom6, mom30, dist200, volr, atrp, tief30, hoch30, serie, dochtu, dochto, bbwpct, divbull, divbear, atrv, ret FROM bot_faelle WHERE ebene = ?').bind(iv).all()).results) || [];
+  const alle = ((await env.DB.prepare('SELECT coin, at, close, phase, rsi, bbpos, mom6, mom30, dist200, volr, atrp, tief30, hoch30, serie, dochtu, dochto, bbwpct, divbull, divbear, atrv, chop, adx, wesw, pwsw, mo, fibr, eqsw, ret FROM bot_faelle WHERE ebene = ?').bind(iv).all()).results) || [];
   // ZIEL VOR STOPP: je Coin die Schlusskurse in Zeitfolge; Ziel/Stopp = 1 Schwankungsbreite (ATR) in/gegen Signalrichtung
   const proCoinReihe = {}; for (const r of alle) (proCoinReihe[r.coin] = proCoinReihe[r.coin] || []).push(r);
   for (const c in proCoinReihe) { proCoinReihe[c].sort((a, b) => a.at - b.at); proCoinReihe[c].forEach((r, i) => { r._i = i; }); }
@@ -11957,8 +12026,77 @@ const RW_BOT_SITUATION = {
   divBull: r => r.divbull === 1, divBear: r => r.divbear === 1, volVersiegt: r => r.volr < 0.5 && Math.abs(r.mom6) > 2 * r.atrp,
   atrSprung: r => r.atrv != null && r.atrv > 1.8, tiefHammerVol: r => r.tief30 === 1 && r.dochtu > 0.5 && r.volr > 1.5,
   hochSternVol: r => r.hoch30 === 1 && r.dochto > 0.5 && r.volr > 1.5,
+  // ---- 02.12.2026: Range/Trend, Marken, Fib-Zonen, Liquiditaet ----
+  seitwaerts: r => r.chop != null && r.adx != null && (r.chop > 61.8 || r.adx < 18),
+  trendStark: r => r.adx != null && r.adx > 25,
+  bbUntenRange: r => r.bbpos != null && r.bbpos < -1 && r.chop != null && (r.chop > 61.8 || r.adx < 18),
+  bbObenRange: r => r.bbpos != null && r.bbpos > 1 && r.chop != null && (r.chop > 61.8 || r.adx < 18),
+  weSweepTief: r => r.wesw === 1, weSweepHoch: r => r.wesw === -1, pwSweepTief: r => r.pwsw === 1, pwSweepHoch: r => r.pwsw === -1,
+  moZurueck: r => r.mo === 1, moVerloren: r => r.mo === -1,
+  silberAuf: r => r.fibr != null && r.fibr >= 0.382 && r.fibr <= 0.415, silberAb: r => r.fibr != null && r.fibr <= -0.382 && r.fibr >= -0.415,
+  goldAuf: r => r.fibr != null && r.fibr >= 0.618 && r.fibr <= 0.65, goldAb: r => r.fibr != null && r.fibr <= -0.618 && r.fibr >= -0.65,
+  liqTief: r => r.eqsw === 1, liqHoch: r => r.eqsw === -1,
 };
-function rwBotMerkmale(k, h, abIndex) {
+function rwBotMerkmale(k, h, abIndex) { return rwBotZusatz(k, rwBotMerkmaleBasis(k, h, abIndex)); }
+function rwBotZusatz(k, rows) {
+  // 02.12.2026 (gewuenscht: "den Bot befuettern, damit er genauer wird"): zusaetzliche Merkmale. Der Bot uebernimmt eine
+  // daraus gebildete Situation nur, wenn sie im Training verlaesslich besser ist (100+ Faelle, z >= 2, mehrere Coins, beide Zeithaelften).
+  // chop/adx: Seitwaerts vs. Trend · wesw/pwsw: Wochenend-/Vorwochen-Tief kurz unterschritten und zurueckerobert (+1) bzw.
+  // Hoch ueberschritten und wieder darunter (-1) · mo: Monatseroeffnung zurueckerobert (+1) / verloren (-1) · fibr: Ruecklauf im
+  // 30-Kerzen-Schwung (+ = Ruecksetzer im Aufschwung, - = Erholung im Abschwung) · eqsw: gleiche Tiefs/Hochs (Liquiditaet) abgeholt.
+  // WICHTIG: steht 1:1 auch in app.js.
+  try {
+    const n = k.length; if (n < 60 || !rows || !rows.length) return rows;
+    const D = 864e5, bar = k[n - 1].date - k[n - 2].date, hi = k.map(x => +x.high), lo = k.map(x => +x.low), c = k.map(x => +x.close);
+    const rund = (x, st) => x == null || !isFinite(x) ? null : Math.round(x * st) / st;
+    const P = 14, atr = new Array(n).fill(null), adx = new Array(n).fill(null), chop = new Array(n).fill(null), tr = new Array(n).fill(0);
+    let a = 0, pd = 0, nd = 0, ad = 0, cnt = 0;
+    for (let i = 1; i < n; i++) {
+      tr[i] = Math.max(hi[i] - lo[i], Math.abs(hi[i] - c[i - 1]), Math.abs(lo[i] - c[i - 1]));
+      const up = hi[i] - hi[i - 1], dn = lo[i - 1] - lo[i], p = up > dn && up > 0 ? up : 0, m = dn > up && dn > 0 ? dn : 0;
+      if (i <= P) { a += tr[i] / P; pd += p / P; nd += m / P; continue; }
+      a = a - a / P + tr[i] / P; pd = pd - pd / P + p / P; nd = nd - nd / P + m / P;
+      const pdi = a > 0 ? 100 * pd / a : 0, ndi = a > 0 ? 100 * nd / a : 0, dx = pdi + ndi > 0 ? 100 * Math.abs(pdi - ndi) / (pdi + ndi) : 0;
+      cnt++; ad = cnt <= P ? ad + dx / P : ad - ad / P + dx / P; if (cnt >= P) adx[i] = ad; atr[i] = a;
+      let s = 0, mx = -Infinity, mn = Infinity; for (let j = i - P + 1; j <= i; j++) { s += tr[j]; mx = Math.max(mx, hi[j]); mn = Math.min(mn, lo[j]); }
+      chop[i] = mx > mn ? 100 * Math.log10(s / (mx - mn)) / Math.log10(P) : null;
+    }
+    const kurz = bar > 0 && bar <= D + 1;
+    const wk = t => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()) - ((d.getUTCDay() + 6) % 7) * D; };
+    const mon = t => { const d = new Date(t); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); };
+    const WE = new Map(), WO = new Map(), MO = new Map();
+    if (kurz) for (let i = 0; i < n; i++) {
+      const t = k[i].date, w = wk(t), wd = new Date(t).getUTCDay();
+      const o = WO.get(w) || { h: -Infinity, l: Infinity }; o.h = Math.max(o.h, hi[i]); o.l = Math.min(o.l, lo[i]); WO.set(w, o);
+      if (wd === 6 || wd === 0) { const nw = w + 7 * D, e = WE.get(nw) || { h: -Infinity, l: Infinity }; e.h = Math.max(e.h, hi[i]); e.l = Math.min(e.l, lo[i]); WE.set(nw, e); }
+      const m = mon(t); if (!MO.has(m)) MO.set(m, k[i].open != null ? +k[i].open : i > 0 ? c[i - 1] : c[i]);
+    }
+    const idx = new Map(); for (let i = 0; i < n; i++) idx.set(k[i].date, i);
+    for (const r of rows) {
+      const i = idx.get(r.at); if (i == null || i < 45) continue;
+      r.chop = rund(chop[i], 10); r.adx = rund(adx[i], 10);
+      if (kurz) {
+        const t = k[i].date, w = wk(t), wd = new Date(t).getUTCDay(), we = WE.get(w), pw = WO.get(w - 7 * D), mo = MO.get(mon(t));
+        const sw = lv => lv && isFinite(lv.l) ? (lo[i] < lv.l && c[i] > lv.l ? 1 : hi[i] > lv.h && c[i] < lv.h ? -1 : 0) : null;
+        r.wesw = wd >= 1 && wd <= 5 ? sw(we) : null; r.pwsw = sw(pw);
+        r.mo = mo != null ? (c[i - 1] < mo && c[i] > mo ? 1 : c[i - 1] > mo && c[i] < mo ? -1 : 0) : null;
+      } else { r.wesw = null; r.pwsw = null; r.mo = null; }
+      let mx = -Infinity, mxI = -1, mn = Infinity, mnI = -1;
+      for (let j = i - 30; j < i; j++) { if (hi[j] > mx) { mx = hi[j]; mxI = j; } if (lo[j] < mn) { mn = lo[j]; mnI = j; } }
+      r.fibr = mx > mn ? rund(mnI < mxI ? (mx - c[i]) / (mx - mn) : -(c[i] - mn) / (mx - mn), 1000) : null;
+      const tol = (atr[i] || 0) * 0.15, L = [], H = []; let lev = null, levH = null;
+      for (let j = Math.max(2, i - 40); j < i - 2; j++) {
+        if (lo[j] <= lo[j - 1] && lo[j] <= lo[j - 2] && lo[j] <= lo[j + 1] && lo[j] <= lo[j + 2]) L.push(lo[j]);
+        if (hi[j] >= hi[j - 1] && hi[j] >= hi[j - 2] && hi[j] >= hi[j + 1] && hi[j] >= hi[j + 2]) H.push(hi[j]);
+      }
+      for (let x = 0; x < L.length && lev == null; x++) for (let y = x + 1; y < L.length; y++) if (Math.abs(L[x] - L[y]) <= tol) { lev = Math.min(L[x], L[y]); break; }
+      for (let x = 0; x < H.length && levH == null; x++) for (let y = x + 1; y < H.length; y++) if (Math.abs(H[x] - H[y]) <= tol) { levH = Math.max(H[x], H[y]); break; }
+      r.eqsw = lev != null && lo[i] < lev && c[i] > lev ? 1 : levH != null && hi[i] > levH && c[i] < levH ? -1 : (lev != null || levH != null ? 0 : null);
+    }
+  } catch (e) {}
+  return rows;
+}
+function rwBotMerkmaleBasis(k, h, abIndex) {
   // WICHTIG: diese Funktion steht 1:1 auch in app.js (Bot-Markierungen) -- bei Aenderungen beide anpassen.
   const n = k.length, c = k.map(x => x.close), v = k.map(x => x.volume || 0);
   const pre = [0], preV = [0]; for (let i = 0; i < n; i++) { pre.push(pre[i] + c[i]); preV.push(preV[i] + v[i]); }
