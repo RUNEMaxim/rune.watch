@@ -8190,7 +8190,14 @@ async function kiNewsLauf(env, erzwingen = false) {
       const L = job.live || {}, liveListe = [];
       const istLiveThema = e => /(nodes?|knoten).{0,40}(auf|on) v?\d+\.\d+\.\d+|aktuelle version|current version|reported as current|angehalten|halted|churn.{0,20}(paus|halt|stopp)|stimmen|votes?\b.*\d+ (von|of) \d+/i.test(e.titelDe + ' ' + e.titelEn);
       for (let k = sauber.length - 1; k >= 0; k--) if (/THORNode live|THORNode$/i.test(sauber[k].quelle || '') && istLiveThema(sauber[k])) sauber.splice(k, 1);
-      const nodes = L.aktiveNodes, naechste = L.version && L.version.naechste;
+      const nodes = L.aktiveNodes;
+      // 02.12.2026: /version.next springt erst bei 2/3 um -- hoechste Version unter den aktiven Nodes nehmen, wenn neuer
+      let naechste = L.version && L.version.naechste;
+      try {
+        const vz = s => String(s || '').replace(/^v/, '').split('.').map(x => parseInt(x, 10) || 0), gr = (a, b) => { const x = vz(a), y = vz(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i]; return false; };
+        const hoechste = Object.keys((nodes && nodes.jeVersion) || {}).reduce((m, v) => (!m || gr(v, m) ? v : m), null);
+        if (hoechste && (!naechste || gr(hoechste, naechste))) naechste = hoechste;
+      } catch (e) {}
       if (nodes && nodes.anzahl && naechste) {
         const v = String(naechste).replace(/^v/, ''), auf = nodes.jeVersion ? Object.entries(nodes.jeVersion).filter(([k]) => String(k).replace(/^v/, '') === v).reduce((a, [, n]) => a + n, 0) : 0;
         if (auf < nodes.anzahl) liveListe.push({ kategorie: 'upgrade', wichtig: true, datum: heute, titelDe: `${auf} von ${nodes.anzahl} aktiven Nodes auf v${v}`, titelEn: `${auf} of ${nodes.anzahl} active nodes on v${v}`,
@@ -9204,7 +9211,22 @@ async function netzZustand(env) {
   // aktivIds: Kurzkennungen der aktiven Nodes -- fuer "Churn abgeschlossen: X rein, Y raus"
   // ziel/letzte: fuer die Keygen-Meldungen (netzKeygenSchritt) -- ziel = naechster Churn-Versuch, letzte = letzter echter Churn
   const ziel = Number(netz && netz.next_churn_height) || 0, letzte = Number(netz && netz.last_churn_height) || 0;
-  return { at: Date.now(), hoehe: H, churn, ziel, letzte, ketten, wasm, wasmSchluessel, warteschlange, jails, lag, abst, abstN, aktiv: aktiv.length, aktivIds: aktiv.map(n => String(n.node_address || '').slice(-8)), mimirWerte };
+  // VERSIONS-UPGRADE AB DER ERSTEN NODE (gefragt 02.12.2026: "Validators upgrading to 3.21.6: 2 of 95" stand woanders,
+  // in rune.watch nicht). /thorchain/version.next springt erst bei 2/3 um -- deshalb direkt aus den Versionen der aktiven Nodes.
+  let upg = null;
+  try {
+    const vz = s => String(s || '').replace(/^v/, '').split('.').map(x => parseInt(x, 10) || 0);
+    const cmp = (a, b) => { const x = vz(a), y = vz(b); for (let i = 0; i < 3; i++) if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) - (y[i] || 0); return 0; };
+    const vs = aktiv.map(n => String(n.version || '')).filter(Boolean);
+    if (vs.length) {
+      const neu = vs.reduce((m, v) => (cmp(v, m) > 0 ? v : m), vs[0]), alt0 = vs.reduce((m, v) => (cmp(v, m) < 0 ? v : m), vs[0]);
+      if (cmp(neu, alt0) > 0) {
+        const auf = vs.filter(v => cmp(v, neu) >= 0).length;
+        upg = { v: neu.replace(/^v/, ''), auf, aktiv: vs.length, noetig: Math.ceil(vs.length * 2 / 3) };
+      }
+    }
+  } catch (e) {}
+  return { at: Date.now(), hoehe: H, churn, ziel, letzte, ketten, wasm, wasmSchluessel, warteschlange, jails, lag, abst, abstN, upg, aktiv: aktiv.length, aktivIds: aktiv.map(n => String(n.node_address || '').slice(-8)), mimirWerte };
 }
 const NETZ_CHURN_TXT = {
   halt: ['Churn angehalten (HALTCHURNING)', 'Churn halted (HALTCHURNING)'],
@@ -9327,6 +9349,18 @@ async function netzVerlaufSchritt(env) {
   if (z.churn == null) z.churn = alt && alt.churn || 'normal';
   const neu = alt ? netzWechsel(alt, z) : [];
   try { neu.push(...await netzKeygenSchritt(alt, z)); } catch (e) { console.warn('[netz-verlauf] keygen:', e && e.message || e); }
+  // Upgrade-Meldungen: Start, je Viertel, 2/3 erreicht, fertig (02.12.2026)
+  try {
+    const a = alt && alt.upg, u = z.upg, stufe = x => x ? (x.auf >= x.aktiv ? 4 : x.auf >= x.noetig ? 3 : Math.floor(x.auf / x.aktiv * 4)) : -1;
+    const txt = x => {
+      const p = Math.round(x.auf / x.aktiv * 1000) / 10, fehlt = Math.max(0, x.noetig - x.auf);
+      return x.auf >= x.noetig
+        ? { de: `Upgrade auf THORNode ${x.v}: ${x.auf} von ${x.aktiv} aktiven Nodes (${p} %) – 2/3 erreicht`, en: `Upgrade to THORNode ${x.v}: ${x.auf} of ${x.aktiv} active nodes (${p}%) – 2/3 reached` }
+        : { de: `Validatoren aktualisieren auf THORNode ${x.v}: ${x.auf} von ${x.aktiv} aktiven Nodes (${p} %) · ${x.noetig} nötig (2/3), noch ${fehlt}`, en: `Validators upgrading to THORNode ${x.v}: ${x.auf} of ${x.aktiv} active nodes (${p}%) · ${x.noetig} needed (2/3), ${fehlt} to go` };
+    };
+    if (u && (!a || a.v !== u.v || stufe(u) > stufe(a))) neu.push({ art: 'info', chain: 'UPGRADE', ...txt(u) });
+    else if (!u && a && a.v) neu.push({ art: 'ok', chain: 'UPGRADE', de: `Upgrade abgeschlossen: alle aktiven Nodes auf THORNode ${a.v}`, en: `Upgrade complete: all active nodes on THORNode ${a.v}` });
+  } catch (e) {}
   // CHURN ABGESCHLOSSEN ALS PUSH (gewuenscht 19.11.2026, Nutzer-Wunsch auf X): Basis = aktive Nodes vor dem Churn
   // (im Normalbetrieb laufend aktualisiert, waehrend Keygen/Migration festgehalten). Erfolgreich = Migration -> Normal.
   z.basis = z.churn === 'normal' ? (z.aktivIds || []) : ((alt && (alt.basis || alt.aktivIds)) || []);
