@@ -203,6 +203,92 @@ async function handleBonderZahl(request, env) {
   try { v.monat = await rwBonderMonatLesen(env); } catch (e) {}
   return json(v, env);
 }
+// ---- MEMOLESS-SWAPS (gewuenscht 04.12.2026: "wieviel Volumen auf Memoless-Swaps") ----
+// Memoless = Swap, dessen Eingangs-Memo leer ist (Referenz steckt in den letzten Stellen des Betrags) oder nur aus
+// einer Referenz besteht (R:12345 / REF:12345). Explorer zeigen solche Swaps als "Unknown". Jede Minute werden die neuen
+// Swap-Aktionen von Midgard gelesen (bis zur letzten bekannten), zusaetzlich rueckwaerts bis 30 Tage nachgeholt.
+// Gespeichert je Swap (Tx-ID, Zeit, USD, memoless ja/nein), 35 Tage.
+const RW_MEMOLESS_RE = /^\s*(r|ref|reference)\s*:\s*\d{1,8}\s*$/i;
+async function rwMemolessTabelle(env) {
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS memoless_swaps (txid TEXT PRIMARY KEY, at INTEGER, usd REAL, ml INTEGER, asset TEXT)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS memoless_swaps_at ON memoless_swaps (at)').run();
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS memoless_status (k TEXT PRIMARY KEY, v TEXT)').run();
+}
+function rwMemolessZeile(a) {
+  try {
+    if (!a || a.type !== 'swap' || a.status === 'pending') return null;
+    const inn = (a.in || [])[0], c = inn && (inn.coins || [])[0], sw = (a.metadata && a.metadata.swap) || {};
+    const txid = inn && inn.txID; if (!txid || !c) return null;
+    const memo = String(sw.memo == null ? '' : sw.memo).trim();
+    const ml = memo === '' || RW_MEMOLESS_RE.test(memo) ? 1 : 0;
+    const usd = (Number(c.amount) || 0) / 1e8 * (Number(sw.inPriceUSD) || 0);
+    return { txid, at: Math.floor(Number(a.date) / 1e6), usd: isFinite(usd) ? usd : 0, ml, asset: String(c.asset || '') };
+  } catch (e) { return null; }
+}
+async function rwMemolessSchreiben(env, zeilen) {
+  if (!zeilen.length) return;
+  const st = env.DB.prepare('INSERT OR IGNORE INTO memoless_swaps (txid, at, usd, ml, asset) VALUES (?, ?, ?, ?, ?)');
+  for (let i = 0; i < zeilen.length; i += 50) await env.DB.batch(zeilen.slice(i, i + 50).map(z => st.bind(z.txid, z.at, z.usd, z.ml, z.asset)));
+}
+async function rwMemolessSeite(token) {
+  const j = await fetchFromBases(getMidgardBases(), `/actions?type=swap&limit=50${token ? `&nextPageToken=${token}` : ''}`, { timeoutMs: 12000 });
+  return { actions: (j && Array.isArray(j.actions)) ? j.actions : [], next: (j && j.meta && j.meta.nextPageToken) || null };
+}
+async function rwMemolessSchritt(env) {
+  if (!env.DB) return;
+  await rwMemolessTabelle(env);
+  const get = async k => { const r = await env.DB.prepare('SELECT v FROM memoless_status WHERE k = ?').bind(k).first(); return r ? r.v : null; };
+  const set = (k, v) => env.DB.prepare('INSERT OR REPLACE INTO memoless_status (k, v) VALUES (?, ?)').bind(k, String(v)).run();
+  // 1) vorwaerts: neueste Seiten bis zur zuletzt gesehenen Zeit
+  const bis = Number(await get('neuest')) || 0;
+  let token = null, neuest = bis, zeilen = [], aeltesteNeu = null;
+  for (let s = 0; s < 8; s++) {
+    const { actions, next } = await rwMemolessSeite(token);
+    let fertig = !actions.length;
+    for (const a of actions) {
+      const z = rwMemolessZeile(a); if (!z) continue;
+      if (bis && z.at <= bis - 60000) { fertig = true; continue; }
+      zeilen.push(z); neuest = Math.max(neuest, z.at);
+    }
+    if (!bis && s === 0) { aeltesteNeu = next; fertig = true; } // erster Lauf: eine Seite, Rest holt das Nachholen
+    if (fertig || !next) break; token = next;
+  }
+  await rwMemolessSchreiben(env, zeilen);
+  if (neuest > bis) await set('neuest', neuest);
+  if (aeltesteNeu) await set('zurueck', aeltesteNeu);
+  // 2) rueckwaerts nachholen bis 30 Tage (je Lauf bis 6 Seiten)
+  let zt = await get('zurueck');
+  if (zt && zt !== 'fertig') {
+    const grenze = Date.now() - 30 * 864e5; let alt = [];
+    for (let s = 0; s < 6 && zt && zt !== 'fertig'; s++) {
+      const { actions, next } = await rwMemolessSeite(zt);
+      let zuAlt = false;
+      for (const a of actions) { const z = rwMemolessZeile(a); if (!z) continue; if (z.at < grenze) { zuAlt = true; continue; } alt.push(z); }
+      zt = zuAlt || !next || !actions.length ? 'fertig' : next;
+    }
+    await rwMemolessSchreiben(env, alt);
+    await set('zurueck', zt || 'fertig');
+  }
+  if (Math.random() < 0.02) await env.DB.prepare('DELETE FROM memoless_swaps WHERE at < ?').bind(Date.now() - 35 * 864e5).run();
+}
+let RW_MEMOLESS_CACHE = null;
+async function rwMemolessStand(env) {
+  if (RW_MEMOLESS_CACHE && Date.now() - RW_MEMOLESS_CACHE.t < 60000) return RW_MEMOLESS_CACHE.v;
+  if (!env.DB) return { fehler: 'keine DB' };
+  await rwMemolessTabelle(env);
+  const jetzt = Date.now(), fenster = async ms => {
+    const r = await env.DB.prepare('SELECT SUM(CASE WHEN ml = 1 THEN 1 ELSE 0 END) AS n, SUM(CASE WHEN ml = 1 THEN usd ELSE 0 END) AS usd, COUNT(*) AS alln, SUM(usd) AS allusd FROM memoless_swaps WHERE at >= ?').bind(jetzt - ms).first();
+    return { n: Number(r && r.n) || 0, usd: Number(r && r.usd) || 0, alln: Number(r && r.alln) || 0, allusd: Number(r && r.allusd) || 0 };
+  };
+  const tageR = await env.DB.prepare("SELECT strftime('%Y-%m-%d', at / 1000, 'unixepoch') AS tag, SUM(CASE WHEN ml = 1 THEN usd ELSE 0 END) AS usd, SUM(CASE WHEN ml = 1 THEN 1 ELSE 0 END) AS n, SUM(usd) AS allusd FROM memoless_swaps WHERE at >= ? GROUP BY tag ORDER BY tag").bind(jetzt - 31 * 864e5).all();
+  const assetsR = await env.DB.prepare('SELECT asset, SUM(usd) AS usd, COUNT(*) AS n FROM memoless_swaps WHERE ml = 1 AND at >= ? GROUP BY asset ORDER BY usd DESC LIMIT 8').bind(jetzt - 30 * 864e5).all();
+  const aeltest = await env.DB.prepare('SELECT MIN(at) AS a FROM memoless_swaps').first();
+  const v = { t: jetzt, seit: Number(aeltest && aeltest.a) || null, d1: await fenster(864e5), d7: await fenster(7 * 864e5), d30: await fenster(30 * 864e5),
+    tage: (tageR && tageR.results || []).map(x => ({ tag: x.tag, usd: Number(x.usd) || 0, n: Number(x.n) || 0, allusd: Number(x.allusd) || 0 })),
+    assets: (assetsR && assetsR.results || []).map(x => ({ asset: x.asset, usd: Number(x.usd) || 0, n: Number(x.n) || 0 })) };
+  RW_MEMOLESS_CACHE = { t: jetzt, v };
+  return v;
+}
 // 01.12.2026 (gewuenscht: Monatsreport): Bonder zum Monatsschluss = Stand am 1. des Monats 00:00 UTC (Archiv-Blockhoehe)
 async function rwBonderMonatLesen(env) {
   if (!env.DB) return null;
@@ -6249,6 +6335,9 @@ const RW_HAUPT = {
       }
       if (url.pathname === '/bonder-zahl') {
         return await handleBonderZahl(request, env);
+      }
+      if (url.pathname === '/memoless') {
+        return json(await rwMemolessStand(env), env);
       }
       if (url.pathname === '/rw-apy') {
         return await handleRwApy(request, env);
@@ -16511,6 +16600,7 @@ export default {
     const min = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
     try { ctx.waitUntil(rwVolSchritt(env).catch(() => {})); } catch (e) {}
     try { ctx.waitUntil(rwBonderWocheSchritt(env).catch(() => {})); } catch (e) {}
+    try { ctx.waitUntil(rwMemolessSchritt(env).catch(e => console.warn('[memoless]', e && e.message || e))); } catch (e) {}
     if (min > 90 && min < 1430) { try { ctx.waitUntil(rwT3Schritt(env).catch(() => {})); } catch (e) {} }
     return haupt;
   },
