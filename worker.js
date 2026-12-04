@@ -213,6 +213,62 @@ async function rwMemolessTabelle(env) {
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS memoless_swaps (txid TEXT PRIMARY KEY, at INTEGER, usd REAL, ml INTEGER, asset TEXT)').run();
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS memoless_swaps_at ON memoless_swaps (at)').run();
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS memoless_status (k TEXT PRIMARY KEY, v TEXT)').run();
+  try { await env.DB.prepare('ALTER TABLE memoless_swaps ADD COLUMN menge TEXT').run(); } catch (e) {}
+  try { await env.DB.prepare('ALTER TABLE memoless_swaps ADD COLUMN memo TEXT').run(); } catch (e) {}
+}
+// Prueft offene L1-Swaps (ml = -1): memoless, wenn
+//  a) das beobachtete Eingangs-Memo bei THORNode leer ist oder nur eine Referenz (R:12345) enthaelt, oder
+//  b) die aus den letzten Stellen des Betrags gelesene Referenz bei THORNode registriert ist und genau auf dieses Memo zeigt.
+const RW_MEMOLESS_REF_CACHE = new Map();
+async function rwMemolessRefMemo(asset, ref) {
+  const k = asset + '/' + ref;
+  if (RW_MEMOLESS_REF_CACHE.has(k)) return RW_MEMOLESS_REF_CACHE.get(k);
+  let m = null;
+  try {
+    const j = await fetchFromBases(getThornodeBases(), `/thorchain/memo/${asset}/${ref}`, { timeoutMs: 8000 });
+    m = String((j && (j.memo || j.reference_memo || (j.reference && j.reference.memo))) || '').trim() || null;
+  } catch (e) { m = null; }
+  RW_MEMOLESS_REF_CACHE.set(k, m); if (RW_MEMOLESS_REF_CACHE.size > 2000) RW_MEMOLESS_REF_CACHE.clear();
+  return m;
+}
+async function rwMemolessPruefen(env, max = 25) {
+  const r = await env.DB.prepare('SELECT txid, asset, menge, memo FROM memoless_swaps WHERE ml = -1 ORDER BY at DESC LIMIT ?').bind(max).all();
+  const offen = (r && r.results) || [];
+  if (!offen.length) return;
+  const st = env.DB.prepare('UPDATE memoless_swaps SET ml = ? WHERE txid = ?');
+  const erg = [], diag = [];
+  await Promise.all(offen.map(async (z) => {
+    let ml = null; const dg = { tx: z.txid.slice(0, 12), asset: z.asset, menge: z.menge, midgardMemo: String(z.memo || '').slice(0, 60) };
+    if (diag.length < 8) diag.push(dg);
+    try {
+      const t = await fetchFromBases(getThornodeBases(), `/thorchain/tx/${z.txid}`, { timeoutMs: 8000 });
+      const om = (t && t.observed_tx && t.observed_tx.tx) || (t && t.tx) || null;
+      dg.thornode = om ? String(om.memo == null ? '' : om.memo).slice(0, 60) : '(kein tx)';
+      if (om) {
+        const m = String(om.memo == null ? '' : om.memo).trim();
+        if (m === '' || RW_MEMOLESS_RE.test(m)) ml = 1;
+        else ml = 0;
+      }
+    } catch (e) { /* unten Betragspruefung */ }
+    if (ml !== 1 && z.memo) {
+      try {
+        const n = BigInt(String(z.menge || '0').replace(/\D/g, '') || '0');
+        const refs = new Set();
+        const r8 = Number(n % 100000n); if (r8) refs.add(r8);
+        if (n % 100n === 0n) { const r6 = Number((n / 100n) % 100000n); if (r6) refs.add(r6); }
+        for (const ref of refs) {
+          const rm = await rwMemolessRefMemo(z.asset, ref);
+          (dg.refs = dg.refs || []).push(ref + '=' + (rm ? rm.slice(0, 40) : '-'));
+          if (rm && rm.toLowerCase() === String(z.memo).trim().toLowerCase()) { ml = 1; break; }
+        }
+        if (ml === null) ml = 0;
+      } catch (e) { /* naechster Lauf */ }
+    }
+    dg.ml = ml;
+    if (ml !== null) erg.push(st.bind(ml, z.txid));
+  }));
+  if (erg.length) await env.DB.batch(erg);
+  try { await env.DB.prepare('INSERT OR REPLACE INTO memoless_status (k, v) VALUES (?, ?)').bind('diag', JSON.stringify({ t: Date.now(), geprueft: offen.length, beispiele: diag })).run(); } catch (e) {}
 }
 function rwMemolessZeile(a) {
   try {
@@ -220,15 +276,19 @@ function rwMemolessZeile(a) {
     const inn = (a.in || [])[0], c = inn && (inn.coins || [])[0], sw = (a.metadata && a.metadata.swap) || {};
     const txid = inn && inn.txID; if (!txid || !c) return null;
     const memo = String(sw.memo == null ? '' : sw.memo).trim();
-    const ml = memo === '' || RW_MEMOLESS_RE.test(memo) ? 1 : 0;
+    const asset = String(c.asset || '');
+    // 04.12.2026: THORNode loest die Referenz VOR der Verarbeitung zum registrierten Memo auf -> Midgard zeigt das volle
+    // Swap-Memo. Daher: L1-Eingaenge als "offen" (-1) speichern und spaeter per THORNode pruefen (rwMemolessPruefen).
+    const kandidat = asset.includes('.') && !asset.startsWith('THOR.') && !asset.includes('~');
+    const ml = (memo === '' || RW_MEMOLESS_RE.test(memo)) ? 1 : (kandidat ? -1 : 0);
     const usd = (Number(c.amount) || 0) / 1e8 * (Number(sw.inPriceUSD) || 0);
-    return { txid, at: Math.floor(Number(a.date) / 1e6), usd: isFinite(usd) ? usd : 0, ml, asset: String(c.asset || '') };
+    return { txid, at: Math.floor(Number(a.date) / 1e6), usd: isFinite(usd) ? usd : 0, ml, asset, menge: String(c.amount || ''), memo };
   } catch (e) { return null; }
 }
 async function rwMemolessSchreiben(env, zeilen) {
   if (!zeilen.length) return;
-  const st = env.DB.prepare('INSERT OR IGNORE INTO memoless_swaps (txid, at, usd, ml, asset) VALUES (?, ?, ?, ?, ?)');
-  for (let i = 0; i < zeilen.length; i += 50) await env.DB.batch(zeilen.slice(i, i + 50).map(z => st.bind(z.txid, z.at, z.usd, z.ml, z.asset)));
+  const st = env.DB.prepare('INSERT OR IGNORE INTO memoless_swaps (txid, at, usd, ml, asset, menge, memo) VALUES (?, ?, ?, ?, ?, ?, ?)');
+  for (let i = 0; i < zeilen.length; i += 50) await env.DB.batch(zeilen.slice(i, i + 50).map(z => st.bind(z.txid, z.at, z.usd, z.ml, z.asset, z.menge || null, z.memo || null)));
 }
 async function rwMemolessSeite(token) {
   const j = await fetchFromBases(getMidgardBases(), `/actions?type=swap&limit=50${token ? `&nextPageToken=${token}` : ''}`, { timeoutMs: 12000 });
@@ -269,6 +329,12 @@ async function rwMemolessSchritt(env) {
     await rwMemolessSchreiben(env, alt);
     await set('zurueck', zt || 'fertig');
   }
+  // 3) einmalig: alte, faelschlich als "nicht memoless" gespeicherte L1-Swaps neu pruefen lassen
+  if (await get('pruef_v2') !== '1') {
+    await env.DB.prepare("UPDATE memoless_swaps SET ml = -1 WHERE ml = 0 AND asset LIKE '%.%' AND asset NOT LIKE 'THOR.%' AND asset NOT LIKE '%~%'").run();
+    await set('pruef_v2', '1');
+  }
+  try { await rwMemolessPruefen(env, 25); } catch (e) { console.warn('[memoless pruefen]', e && e.message || e); }
   if (Math.random() < 0.02) await env.DB.prepare('DELETE FROM memoless_swaps WHERE at < ?').bind(Date.now() - 35 * 864e5).run();
 }
 let RW_MEMOLESS_CACHE = null;
@@ -283,7 +349,15 @@ async function rwMemolessStand(env) {
   const tageR = await env.DB.prepare("SELECT strftime('%Y-%m-%d', at / 1000, 'unixepoch') AS tag, SUM(CASE WHEN ml = 1 THEN usd ELSE 0 END) AS usd, SUM(CASE WHEN ml = 1 THEN 1 ELSE 0 END) AS n, SUM(usd) AS allusd FROM memoless_swaps WHERE at >= ? GROUP BY tag ORDER BY tag").bind(jetzt - 31 * 864e5).all();
   const assetsR = await env.DB.prepare('SELECT asset, SUM(usd) AS usd, COUNT(*) AS n FROM memoless_swaps WHERE ml = 1 AND at >= ? GROUP BY asset ORDER BY usd DESC LIMIT 8').bind(jetzt - 30 * 864e5).all();
   const aeltest = await env.DB.prepare('SELECT MIN(at) AS a FROM memoless_swaps').first();
-  const v = { t: jetzt, seit: Number(aeltest && aeltest.a) || null, d1: await fenster(864e5), d7: await fenster(7 * 864e5), d30: await fenster(30 * 864e5),
+  const offenR = await env.DB.prepare('SELECT COUNT(*) AS n FROM memoless_swaps WHERE ml = -1 AND at >= ?').bind(jetzt - 864e5).first();
+  let diag = null;
+  try {
+    const zR = await env.DB.prepare('SELECT ml, COUNT(*) AS n FROM memoless_swaps GROUP BY ml').all();
+    const sR = await env.DB.prepare('SELECT k, v FROM memoless_status').all();
+    const st = {}; for (const x of (sR && sR.results) || []) st[x.k] = x.k === 'diag' ? (() => { try { return JSON.parse(x.v); } catch (e) { return x.v; } })() : x.v;
+    diag = { version: 'memoless-v2', zaehler: (zR && zR.results) || [], status: st };
+  } catch (e) { diag = { fehler: String(e && e.message || e) }; }
+  const v = { t: jetzt, diag, seit: Number(aeltest && aeltest.a) || null, offen24: Number(offenR && offenR.n) || 0, d1: await fenster(864e5), d7: await fenster(7 * 864e5), d30: await fenster(30 * 864e5),
     tage: (tageR && tageR.results || []).map(x => ({ tag: x.tag, usd: Number(x.usd) || 0, n: Number(x.n) || 0, allusd: Number(x.allusd) || 0 })),
     assets: (assetsR && assetsR.results || []).map(x => ({ asset: x.asset, usd: Number(x.usd) || 0, n: Number(x.n) || 0 })) };
   RW_MEMOLESS_CACHE = { t: jetzt, v };
