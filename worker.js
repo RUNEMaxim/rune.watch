@@ -220,55 +220,65 @@ async function rwMemolessTabelle(env) {
 //  a) das beobachtete Eingangs-Memo bei THORNode leer ist oder nur eine Referenz (R:12345) enthaelt, oder
 //  b) die aus den letzten Stellen des Betrags gelesene Referenz bei THORNode registriert ist und genau auf dieses Memo zeigt.
 const RW_MEMOLESS_REF_CACHE = new Map();
+let RW_MEMOLESS_REF_ROH = null;
 async function rwMemolessRefMemo(asset, ref) {
   const k = asset + '/' + ref;
   if (RW_MEMOLESS_REF_CACHE.has(k)) return RW_MEMOLESS_REF_CACHE.get(k);
   let m = null;
   try {
     const j = await fetchFromBases(getThornodeBases(), `/thorchain/memo/${asset}/${ref}`, { timeoutMs: 8000 });
+    RW_MEMOLESS_REF_ROH = k + ' -> ' + JSON.stringify(j).slice(0, 250);
     m = String((j && (j.memo || j.reference_memo || (j.reference && j.reference.memo))) || '').trim() || null;
-  } catch (e) { m = null; }
+  } catch (e) { m = null; RW_MEMOLESS_REF_ROH = k + ' -> ' + String(e && e.message || e).slice(0, 200); }
   RW_MEMOLESS_REF_CACHE.set(k, m); if (RW_MEMOLESS_REF_CACHE.size > 2000) RW_MEMOLESS_REF_CACHE.clear();
   return m;
 }
 async function rwMemolessPruefen(env, max = 25) {
+  // 04.12.2026 v3: Diagnose zeigte: THORNode liefert bei /thorchain/tx ebenfalls das AUFGELOESTE Memo -> nutzlos, entfernt.
+  // Referenzen gelten nur MemolessTxnTTL (~3600 Bloecke ≈ 6 h) -> nur frische Swaps (< 5 h) pruefbar; aeltere = nicht pruefbar (-2).
+  const jetzt = Date.now();
+  await env.DB.prepare('UPDATE memoless_swaps SET ml = -2 WHERE ml = -1 AND at < ?').bind(jetzt - 5 * 3600e3).run();
   const r = await env.DB.prepare('SELECT txid, asset, menge, memo FROM memoless_swaps WHERE ml = -1 ORDER BY at DESC LIMIT ?').bind(max).all();
   const offen = (r && r.results) || [];
   if (!offen.length) return;
   const st = env.DB.prepare('UPDATE memoless_swaps SET ml = ? WHERE txid = ?');
   const erg = [], diag = [];
+  let roh = null;
   await Promise.all(offen.map(async (z) => {
-    let ml = null; const dg = { tx: z.txid.slice(0, 12), asset: z.asset, menge: z.menge, midgardMemo: String(z.memo || '').slice(0, 60) };
+    let ml = null; const dg = { tx: z.txid.slice(0, 12), asset: z.asset, menge: z.menge, memo: String(z.memo || '').slice(0, 50) };
     if (diag.length < 8) diag.push(dg);
+    if (!z.memo) { ml = 0; dg.ml = ml; erg.push(st.bind(ml, z.txid)); return; }
+    const ziel = String(z.memo).trim().toLowerCase();
     try {
-      const t = await fetchFromBases(getThornodeBases(), `/thorchain/tx/${z.txid}`, { timeoutMs: 8000 });
-      const om = (t && t.observed_tx && t.observed_tx.tx) || (t && t.tx) || null;
-      dg.thornode = om ? String(om.memo == null ? '' : om.memo).slice(0, 60) : '(kein tx)';
-      if (om) {
-        const m = String(om.memo == null ? '' : om.memo).trim();
-        if (m === '' || RW_MEMOLESS_RE.test(m)) ml = 1;
-        else ml = 0;
-      }
-    } catch (e) { /* unten Betragspruefung */ }
-    if (ml !== 1 && z.memo) {
+      // a) THORNode selbst: Referenz-Auszug aus dem Betrag (dezimalgenau wie der Node)
+      const j = await fetchFromBases(getThornodeBases(), `/thorchain/memo/check/${z.asset}/${z.menge}`, { timeoutMs: 8000 });
+      if (!roh) roh = JSON.stringify(j).slice(0, 300);
+      const cm = String((j && (j.memo || j.reference_memo || (j.reference && j.reference.memo))) || '').trim().toLowerCase();
+      const cr = j && (j.reference && typeof j.reference !== 'object' ? j.reference : (j.reference && j.reference.reference)) || null;
+      dg.check = (cr || '-') + '=' + (cm ? cm.slice(0, 30) : '-');
+      if (cm && cm === ziel) ml = 1;
+      else if (cr) { const rm = await rwMemolessRefMemo(z.asset, cr); if (rm && rm.toLowerCase() === ziel) ml = 1; }
+    } catch (e) { dg.check = 'err'; if (!roh) roh = 'err ' + String(e && e.message || e).slice(0, 200); }
+    if (ml !== 1) {
       try {
+        // b) eigene Auslese: letzte 5 Stellen (8 Dezimalen) bzw. bei 6-Dezimalen-Assets
         const n = BigInt(String(z.menge || '0').replace(/\D/g, '') || '0');
         const refs = new Set();
         const r8 = Number(n % 100000n); if (r8) refs.add(r8);
         if (n % 100n === 0n) { const r6 = Number((n / 100n) % 100000n); if (r6) refs.add(r6); }
         for (const ref of refs) {
           const rm = await rwMemolessRefMemo(z.asset, ref);
-          (dg.refs = dg.refs || []).push(ref + '=' + (rm ? rm.slice(0, 40) : '-'));
-          if (rm && rm.toLowerCase() === String(z.memo).trim().toLowerCase()) { ml = 1; break; }
+          (dg.refs = dg.refs || []).push(ref + '=' + (rm ? rm.slice(0, 30) : '-'));
+          if (rm && rm.toLowerCase() === ziel) { ml = 1; break; }
         }
-        if (ml === null) ml = 0;
-      } catch (e) { /* naechster Lauf */ }
+      } catch (e) { /* egal */ }
     }
+    if (ml === null) ml = 0;
     dg.ml = ml;
-    if (ml !== null) erg.push(st.bind(ml, z.txid));
+    erg.push(st.bind(ml, z.txid));
   }));
   if (erg.length) await env.DB.batch(erg);
-  try { await env.DB.prepare('INSERT OR REPLACE INTO memoless_status (k, v) VALUES (?, ?)').bind('diag', JSON.stringify({ t: Date.now(), geprueft: offen.length, beispiele: diag })).run(); } catch (e) {}
+  try { await env.DB.prepare('INSERT OR REPLACE INTO memoless_status (k, v) VALUES (?, ?)').bind('diag', JSON.stringify({ t: Date.now(), geprueft: offen.length, checkAntwort: roh, refAntwort: RW_MEMOLESS_REF_ROH, beispiele: diag })).run(); } catch (e) {}
 }
 function rwMemolessZeile(a) {
   try {
@@ -330,9 +340,10 @@ async function rwMemolessSchritt(env) {
     await set('zurueck', zt || 'fertig');
   }
   // 3) einmalig: alte, faelschlich als "nicht memoless" gespeicherte L1-Swaps neu pruefen lassen
-  if (await get('pruef_v2') !== '1') {
-    await env.DB.prepare("UPDATE memoless_swaps SET ml = -1 WHERE ml = 0 AND asset LIKE '%.%' AND asset NOT LIKE 'THOR.%' AND asset NOT LIKE '%~%'").run();
-    await set('pruef_v2', '1');
+  if (await get('pruef_v3') !== '1') {
+    await env.DB.prepare("UPDATE memoless_swaps SET ml = -1 WHERE ml IN (0, -2) AND asset LIKE '%.%' AND asset NOT LIKE 'THOR.%' AND asset NOT LIKE '%~%'").run();
+    await set('pruef_seit', Date.now() - 5 * 3600e3);
+    await set('pruef_v3', '1');
   }
   try { await rwMemolessPruefen(env, 25); } catch (e) { console.warn('[memoless pruefen]', e && e.message || e); }
   if (Math.random() < 0.02) await env.DB.prepare('DELETE FROM memoless_swaps WHERE at < ?').bind(Date.now() - 35 * 864e5).run();
@@ -343,10 +354,10 @@ async function rwMemolessStand(env) {
   if (!env.DB) return { fehler: 'keine DB' };
   await rwMemolessTabelle(env);
   const jetzt = Date.now(), fenster = async ms => {
-    const r = await env.DB.prepare('SELECT SUM(CASE WHEN ml = 1 THEN 1 ELSE 0 END) AS n, SUM(CASE WHEN ml = 1 THEN usd ELSE 0 END) AS usd, COUNT(*) AS alln, SUM(usd) AS allusd FROM memoless_swaps WHERE at >= ?').bind(jetzt - ms).first();
+    const r = await env.DB.prepare('SELECT SUM(CASE WHEN ml = 1 THEN 1 ELSE 0 END) AS n, SUM(CASE WHEN ml = 1 THEN usd ELSE 0 END) AS usd, SUM(CASE WHEN ml IN (0, 1) THEN 1 ELSE 0 END) AS alln, SUM(CASE WHEN ml IN (0, 1) THEN usd ELSE 0 END) AS allusd FROM memoless_swaps WHERE at >= ?').bind(jetzt - ms).first();
     return { n: Number(r && r.n) || 0, usd: Number(r && r.usd) || 0, alln: Number(r && r.alln) || 0, allusd: Number(r && r.allusd) || 0 };
   };
-  const tageR = await env.DB.prepare("SELECT strftime('%Y-%m-%d', at / 1000, 'unixepoch') AS tag, SUM(CASE WHEN ml = 1 THEN usd ELSE 0 END) AS usd, SUM(CASE WHEN ml = 1 THEN 1 ELSE 0 END) AS n, SUM(usd) AS allusd FROM memoless_swaps WHERE at >= ? GROUP BY tag ORDER BY tag").bind(jetzt - 31 * 864e5).all();
+  const tageR = await env.DB.prepare("SELECT strftime('%Y-%m-%d', at / 1000, 'unixepoch') AS tag, SUM(CASE WHEN ml = 1 THEN usd ELSE 0 END) AS usd, SUM(CASE WHEN ml = 1 THEN 1 ELSE 0 END) AS n, SUM(CASE WHEN ml IN (0, 1) THEN usd ELSE 0 END) AS allusd FROM memoless_swaps WHERE at >= ? GROUP BY tag ORDER BY tag").bind(jetzt - 31 * 864e5).all();
   const assetsR = await env.DB.prepare('SELECT asset, SUM(usd) AS usd, COUNT(*) AS n FROM memoless_swaps WHERE ml = 1 AND at >= ? GROUP BY asset ORDER BY usd DESC LIMIT 8').bind(jetzt - 30 * 864e5).all();
   const aeltest = await env.DB.prepare('SELECT MIN(at) AS a FROM memoless_swaps').first();
   const offenR = await env.DB.prepare('SELECT COUNT(*) AS n FROM memoless_swaps WHERE ml = -1 AND at >= ?').bind(jetzt - 864e5).first();
@@ -357,7 +368,8 @@ async function rwMemolessStand(env) {
     const st = {}; for (const x of (sR && sR.results) || []) st[x.k] = x.k === 'diag' ? (() => { try { return JSON.parse(x.v); } catch (e) { return x.v; } })() : x.v;
     diag = { version: 'memoless-v2', zaehler: (zR && zR.results) || [], status: st };
   } catch (e) { diag = { fehler: String(e && e.message || e) }; }
-  const v = { t: jetzt, diag, seit: Number(aeltest && aeltest.a) || null, offen24: Number(offenR && offenR.n) || 0, d1: await fenster(864e5), d7: await fenster(7 * 864e5), d30: await fenster(30 * 864e5),
+  const pSeit = Number(diag && diag.status && diag.status.pruef_seit) || null;
+  const v = { t: jetzt, diag, seit: pSeit || Number(aeltest && aeltest.a) || null, offen24: Number(offenR && offenR.n) || 0, d1: await fenster(864e5), d7: await fenster(7 * 864e5), d30: await fenster(30 * 864e5),
     tage: (tageR && tageR.results || []).map(x => ({ tag: x.tag, usd: Number(x.usd) || 0, n: Number(x.n) || 0, allusd: Number(x.allusd) || 0 })),
     assets: (assetsR && assetsR.results || []).map(x => ({ asset: x.asset, usd: Number(x.usd) || 0, n: Number(x.n) || 0 })) };
   RW_MEMOLESS_CACHE = { t: jetzt, v };
