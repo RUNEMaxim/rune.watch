@@ -222,6 +222,7 @@ async function rwMemolessTabelle(env) {
 const RW_MEMOLESS_REF_CACHE = new Map();
 let RW_MEMOLESS_REF_ROH = null;
 async function rwMemolessRefMemo(asset, ref) {
+  ref = String(ref).replace(/\D/g, '').padStart(5, '0'); // THORNode will 5 Stellen ("09292"), sonst HTTP 400
   const k = asset + '/' + ref;
   if (RW_MEMOLESS_REF_CACHE.has(k)) return RW_MEMOLESS_REF_CACHE.get(k);
   let m = null;
@@ -353,7 +354,10 @@ async function rwMemolessStand(env) {
   if (RW_MEMOLESS_CACHE && Date.now() - RW_MEMOLESS_CACHE.t < 60000) return RW_MEMOLESS_CACHE.v;
   if (!env.DB) return { fehler: 'keine DB' };
   await rwMemolessTabelle(env);
+  const pSeitF = Number((await env.DB.prepare("SELECT v FROM memoless_status WHERE k = 'pruef_seit'").first() || {}).v) || 0;
   const jetzt = Date.now(), fenster = async ms => {
+    // Anteil nur ueber den Zeitraum, in dem wirklich geprueft wurde (seit pruef_seit)
+    ms = Math.min(ms, pSeitF ? Math.max(0, jetzt - pSeitF) : ms);
     const r = await env.DB.prepare('SELECT SUM(CASE WHEN ml = 1 THEN 1 ELSE 0 END) AS n, SUM(CASE WHEN ml = 1 THEN usd ELSE 0 END) AS usd, SUM(CASE WHEN ml IN (0, 1) THEN 1 ELSE 0 END) AS alln, SUM(CASE WHEN ml IN (0, 1) THEN usd ELSE 0 END) AS allusd FROM memoless_swaps WHERE at >= ?').bind(jetzt - ms).first();
     return { n: Number(r && r.n) || 0, usd: Number(r && r.usd) || 0, alln: Number(r && r.alln) || 0, allusd: Number(r && r.allusd) || 0 };
   };
@@ -366,7 +370,7 @@ async function rwMemolessStand(env) {
     const zR = await env.DB.prepare('SELECT ml, COUNT(*) AS n FROM memoless_swaps GROUP BY ml').all();
     const sR = await env.DB.prepare('SELECT k, v FROM memoless_status').all();
     const st = {}; for (const x of (sR && sR.results) || []) st[x.k] = x.k === 'diag' ? (() => { try { return JSON.parse(x.v); } catch (e) { return x.v; } })() : x.v;
-    diag = { version: 'memoless-v2', zaehler: (zR && zR.results) || [], status: st };
+    diag = { version: 'memoless-v3', zaehler: (zR && zR.results) || [], status: st };
   } catch (e) { diag = { fehler: String(e && e.message || e) }; }
   const pSeit = Number(diag && diag.status && diag.status.pruef_seit) || null;
   const v = { t: jetzt, diag, seit: pSeit || Number(aeltest && aeltest.a) || null, offen24: Number(offenR && offenR.n) || 0, d1: await fenster(864e5), d7: await fenster(7 * 864e5), d30: await fenster(30 * 864e5),
