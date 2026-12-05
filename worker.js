@@ -5884,13 +5884,9 @@ async function handleMemoless(request, env) {
     if (env.MEMOLESS_API_KEY) kopf['x-api-key'] = String(env.MEMOLESS_API_KEY);
     versuche.push({ name: 'own', basis: eigene, headers: kopf, timeoutMs: 8000 });
   }
-  // 05.12.2026: api.thorchain.org verlangt inzwischen einen Client-Schluessel ("Memo registration is not available
-  // to this client"). Ohne eigene Instanz gehoert MEMOLESS_API_KEY zum oeffentlichen Dienst -> dort mitschicken.
-  const pubKopf = { 'Content-Type': 'application/json' };
-  if (!(eigene && eigene !== MEMOLESS_UPSTREAM_DEFAULT) && env && env.MEMOLESS_API_KEY) pubKopf['x-api-key'] = String(env.MEMOLESS_API_KEY);
   versuche.push({
     name: 'public', basis: MEMOLESS_UPSTREAM_DEFAULT,
-    headers: pubKopf,
+    headers: { 'Content-Type': 'application/json' },
     timeoutMs: versuche.length ? 11000 : 15000
   });
 
@@ -5910,18 +5906,7 @@ async function handleMemoless(request, env) {
         console.warn(`[rune-rewards-backend] memoless ${sub}: eigene Instanz HTTP ${res.status}, weiche auf oeffentlichen Dienst aus`);
         continue;
       }
-      let text = await res.text();
-      // 05.12.2026 Diagnose: bei abgelehnter Registrierung anhaengen, ob ein Schluessel mitging und an welche Instanz
-      if (sub === 'register' && res.status >= 400) {
-        try {
-          const j = JSON.parse(text);
-          const hinweis = ` [${v.name}, ${v.headers['x-api-key'] ? 'key sent (' + String(v.headers['x-api-key']).length + ' chars)' : 'no key'}, HTTP ${res.status}]`;
-          if (j && j.error && typeof j.error === 'object') j.error.message = String(j.error.message || '') + hinweis;
-          else if (j && typeof j.error === 'string') j.error = j.error + hinweis;
-          else if (j && j.message) j.message = String(j.message) + hinweis;
-          text = JSON.stringify(j);
-        } catch (e) { /* kein JSON */ }
-      }
+      const text = await res.text();
       return new Response(text, {
         status: res.status,
         headers: {
