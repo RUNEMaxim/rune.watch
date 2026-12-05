@@ -5832,6 +5832,42 @@ async function handleThornodeTimeline(request, env, ctx) {
 }
 
 const MEMOLESS_UPSTREAM_DEFAULT = 'https://api.thorchain.org/memoless/api/v1';
+// ---- STOERUNGSERKENNUNG MEMOLESS-DIENST (05.12.2026, gewuenscht: "solche Bugs muss meine App erkennen") ----
+// Quelle 1: echte Registrierungen ueber den Worker (Erfolg -> ok, 403/5xx/Zeitlimit -> gestoert).
+// Quelle 2: Probe alle 5 Min. mit leerem Register-Aufruf (registriert nichts): 5xx/Zeitlimit -> gestoert,
+//           400/422/2xx (Anfrage kam bis zur Pruefung durch) -> ok. 403 aendert nichts (kann auch "leere Anfrage" heissen).
+// Eine Stoerung gilt 10 Min. ab der letzten Fehlbeobachtung, danach darf wieder versucht werden.
+const RW_ML_DIENST_FENSTER = 10 * 60e3;
+async function rwMlDienstSetzen(env, ok, grund, quelle) {
+  if (!env || !env.DB) return;
+  try {
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS rw_dienst (k TEXT PRIMARY KEY, v TEXT)').run();
+    const alt = await env.DB.prepare("SELECT v FROM rw_dienst WHERE k = 'memoless'").first();
+    let a = null; try { a = alt && JSON.parse(alt.v); } catch (e) {}
+    const jetzt = Date.now();
+    // Probe darf eine Stoerung aus ECHTEN Registrierungen nicht aufheben (leere Anfrage scheitert evtl. vor dem Fehler)
+    if (ok && quelle === 'probe' && a && a.ok === false && a.quelle === 'register' && jetzt - a.t < RW_ML_DIENST_FENSTER) return;
+    const v = ok
+      ? { ok: true, t: jetzt, quelle }
+      : { ok: false, t: jetzt, seit: (a && a.ok === false && a.seit) ? a.seit : jetzt, grund: String(grund || '').slice(0, 160), quelle };
+    await env.DB.prepare("INSERT OR REPLACE INTO rw_dienst (k, v) VALUES ('memoless', ?)").bind(JSON.stringify(v)).run();
+  } catch (e) { /* egal */ }
+}
+async function rwMlDienstStand(env) {
+  try {
+    const r = await env.DB.prepare("SELECT v FROM rw_dienst WHERE k = 'memoless'").first();
+    const a = r && JSON.parse(r.v);
+    if (a && a.ok === false && Date.now() - a.t < RW_ML_DIENST_FENSTER) return { ok: false, grund: a.grund || null, seit: a.seit || a.t, quelle: a.quelle || null };
+    return { ok: true, geprueft: a ? a.t : null };
+  } catch (e) { return { ok: true }; }
+}
+async function rwMlDienstProbe(env) {
+  try {
+    const res = await fetchWithTimeout(`${MEMOLESS_UPSTREAM_DEFAULT}/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', timeoutMs: 10000 });
+    if (res.status >= 500) await rwMlDienstSetzen(env, false, `HTTP ${res.status}`, 'probe');
+    else if (res.status === 400 || res.status === 422 || res.ok) await rwMlDienstSetzen(env, true, null, 'probe');
+  } catch (e) { await rwMlDienstSetzen(env, false, e && e.name === 'AbortError' ? 'timeout' : 'unreachable', 'probe'); }
+}
 const MEMOLESS_ALLOWED_PATHS = new Set(['assets', 'register', 'preflight']);
 
 async function handleMemoless(request, env) {
@@ -5907,6 +5943,13 @@ async function handleMemoless(request, env) {
         continue;
       }
       const text = await res.text();
+      if (sub === 'register') {
+        if (res.ok) await rwMlDienstSetzen(env, true, null, 'register');
+        else if (res.status === 403 || res.status >= 500) {
+          let m = ''; try { const j = JSON.parse(text); m = (j && j.error && (j.error.message || j.error)) || (j && j.message) || ''; } catch (e) {}
+          await rwMlDienstSetzen(env, false, `HTTP ${res.status}${m ? ': ' + m : ''}`, 'register');
+        }
+      }
       return new Response(text, {
         status: res.status,
         headers: {
@@ -5927,6 +5970,7 @@ async function handleMemoless(request, env) {
   }
   const e = letzterFehler;
   const code = e?.name === 'AbortError' ? 'MEMOLESS_TIMEOUT' : 'MEMOLESS_UPSTREAM_FAILED';
+  if (sub === 'register') await rwMlDienstSetzen(env, false, code, 'register');
   return json({ error: { code, message: e?.message || String(e) } }, env, 502);
 }
 
@@ -6425,6 +6469,9 @@ const RW_HAUPT = {
       }
       if (url.pathname === '/bonder-zahl') {
         return await handleBonderZahl(request, env);
+      }
+      if (url.pathname === '/memoless-dienst') {
+        return json(await rwMlDienstStand(env), env);
       }
       if (url.pathname === '/memoless') {
         const txq = String(url.searchParams.get('tx') || '').trim().replace(/^0x/i, '').toUpperCase();
@@ -16711,6 +16758,7 @@ export default {
     try { ctx.waitUntil(rwVolSchritt(env).catch(() => {})); } catch (e) {}
     try { ctx.waitUntil(rwBonderWocheSchritt(env).catch(() => {})); } catch (e) {}
     try { ctx.waitUntil(rwMemolessSchritt(env).catch(e => console.warn('[memoless]', e && e.message || e))); } catch (e) {}
+    try { if (new Date().getUTCMinutes() % 5 === 0) ctx.waitUntil(rwMlDienstProbe(env).catch(() => {})); } catch (e) {}
     if (min > 90 && min < 1430) { try { ctx.waitUntil(rwT3Schritt(env).catch(() => {})); } catch (e) {} }
     return haupt;
   },
