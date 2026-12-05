@@ -5910,7 +5910,18 @@ async function handleMemoless(request, env) {
         console.warn(`[rune-rewards-backend] memoless ${sub}: eigene Instanz HTTP ${res.status}, weiche auf oeffentlichen Dienst aus`);
         continue;
       }
-      const text = await res.text();
+      let text = await res.text();
+      // 05.12.2026 Diagnose: bei abgelehnter Registrierung anhaengen, ob ein Schluessel mitging und an welche Instanz
+      if (sub === 'register' && res.status >= 400) {
+        try {
+          const j = JSON.parse(text);
+          const hinweis = ` [${v.name}, ${v.headers['x-api-key'] ? 'key sent (' + String(v.headers['x-api-key']).length + ' chars)' : 'no key'}, HTTP ${res.status}]`;
+          if (j && j.error && typeof j.error === 'object') j.error.message = String(j.error.message || '') + hinweis;
+          else if (j && typeof j.error === 'string') j.error = j.error + hinweis;
+          else if (j && j.message) j.message = String(j.message) + hinweis;
+          text = JSON.stringify(j);
+        } catch (e) { /* kein JSON */ }
+      }
       return new Response(text, {
         status: res.status,
         headers: {
