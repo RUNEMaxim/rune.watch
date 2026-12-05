@@ -5884,9 +5884,13 @@ async function handleMemoless(request, env) {
     if (env.MEMOLESS_API_KEY) kopf['x-api-key'] = String(env.MEMOLESS_API_KEY);
     versuche.push({ name: 'own', basis: eigene, headers: kopf, timeoutMs: 8000 });
   }
+  // 05.12.2026: api.thorchain.org verlangt inzwischen einen Client-Schluessel ("Memo registration is not available
+  // to this client"). Ohne eigene Instanz gehoert MEMOLESS_API_KEY zum oeffentlichen Dienst -> dort mitschicken.
+  const pubKopf = { 'Content-Type': 'application/json' };
+  if (!(eigene && eigene !== MEMOLESS_UPSTREAM_DEFAULT) && env && env.MEMOLESS_API_KEY) pubKopf['x-api-key'] = String(env.MEMOLESS_API_KEY);
   versuche.push({
     name: 'public', basis: MEMOLESS_UPSTREAM_DEFAULT,
-    headers: { 'Content-Type': 'application/json' },
+    headers: pubKopf,
     timeoutMs: versuche.length ? 11000 : 15000
   });
 
@@ -6427,6 +6431,26 @@ const RW_HAUPT = {
         return await handleBonderZahl(request, env);
       }
       if (url.pathname === '/memoless') {
+        const txq = String(url.searchParams.get('tx') || '').trim().replace(/^0x/i, '').toUpperCase();
+        if (/^[0-9A-F]{64}$/.test(txq)) {
+          // Testabfrage fuer EINEN Swap: alle Rohantworten, um die Memoless-Erkennung an einem echten Beispiel zu pruefen
+          const roh = async (bases, p) => { try { return await fetchFromBases(bases, p, { timeoutMs: 9000 }); } catch (e) { return { fehler: String(e && e.message || e) }; } };
+          const mg = await roh(getMidgardBases(), `/actions?txid=${txq}`);
+          const a = (mg && mg.actions || []).find(x => x.type === 'swap') || (mg && mg.actions || [])[0] || null;
+          const c = a && (a.in || [])[0] && (a.in[0].coins || [])[0];
+          const aus = { tx: txq, midgard: a ? { type: a.type, status: a.status, in: a.in, memo: a.metadata && a.metadata.swap && a.metadata.swap.memo, swapMeta: a.metadata } : mg };
+          aus.thornodeTx = await roh(getThornodeBases(), `/thorchain/tx/${txq}`);
+          aus.thornodeDetails = await roh(getThornodeBases(), `/thorchain/tx/details/${txq}`);
+          aus.memoHash = await roh(getThornodeBases(), `/thorchain/memo/${txq}`);
+          if (c) {
+            aus.check = await roh(getThornodeBases(), `/thorchain/memo/check/${c.asset}/${c.amount}`);
+            const ref = aus.check && aus.check.reference;
+            if (ref) aus.ref = await roh(getThornodeBases(), `/thorchain/memo/${c.asset}/${String(ref).padStart(5, '0')}`);
+          }
+          const zeile = await env.DB.prepare('SELECT * FROM memoless_swaps WHERE txid = ?').bind(txq).first().catch(() => null);
+          aus.gespeichert = zeile || null;
+          return json(aus, env);
+        }
         return json(await rwMemolessStand(env), env);
       }
       if (url.pathname === '/rw-apy') {
