@@ -3040,8 +3040,12 @@ async function rwThorfiSchritt(env) {
       let j;
       try { j = await fetchFromBases(M, `/actions?type=tcy_claim&limit=50${token ? `&nextPageToken=${token}` : ''}`); }
       catch (e) { fehler++; throw e; }
+      await seiteSpeichern((j && j.actions) || []);
+      return (j && j.meta && j.meta.nextPageToken) || null;
+    };
+    const seiteSpeichern = async (acts) => {
       const zeilen = [];
-      for (const act of (j && j.actions) || []) {
+      for (const act of acts) {
         const txt = JSON.stringify(act);
         const m = txt.match(/tcy[:=](thor1[0-9a-z]{38,58})/i);
         const ein = (act.in && act.in[0]) || {}, txid = String(ein.txID || act.txID || '') || ('h' + act.height + ':' + (ein.address || ''));
@@ -3056,7 +3060,6 @@ async function rwThorfiSchritt(env) {
         const teil = zeilen.slice(i, i + 20);
         await env.DB.prepare('INSERT OR IGNORE INTO thorfi_claim (txid, l1, thor, tcy, at) VALUES ' + teil.map(() => '(?, ?, ?, ?, ?)').join(', ')).bind(...teil.flat()).run();
       }
-      return (j && j.meta && j.meta.nextPageToken) || null;
     };
     try {
       await seite(null);
@@ -3068,6 +3071,22 @@ async function rwThorfiSchritt(env) {
           await rwThorfiSetze(env, 'claims_token', token || '');
         }
         if (!token) await rwThorfiSetze(env, 'claims_fertig', '1');
+      }
+      // ZWEITER WEG (08.12.2026, gemeldet: "nur 2.900 Adressen, was ist mit dem Rest?"): Hoert das
+      // Blaettern per Seiten-Token frueher auf als erwartet, weiter nach Datum: Claims, die aelter sind als
+      // der aelteste gespeicherte, bis keine neuen mehr kommen.
+      if ((await rwThorfiState(env, 'claims_fertig')) && !(await rwThorfiState(env, 'alt_fertig'))) {
+        for (let i = 0; i < 10 && Date.now() - t0 < 12000; i++) {
+          const alt = await env.DB.prepare('SELECT MIN(at) AS m, COUNT(*) AS n FROM thorfi_claim').first();
+          if (!alt || !alt.m) break;
+          const vorher = alt.n;
+          let j; try { j = await fetchFromBases(M, `/actions?type=tcy_claim&limit=50&timestamp=${Math.floor(alt.m / 1000)}`); } catch (e) { fehler++; break; }
+          const acts = (j && j.actions) || [];
+          if (!acts.length) { await rwThorfiSetze(env, 'alt_fertig', '1'); break; }
+          await seiteSpeichern(acts);
+          const nachher = await env.DB.prepare('SELECT COUNT(*) AS n FROM thorfi_claim').first();
+          if (!nachher || nachher.n <= vorher) { await rwThorfiSetze(env, 'alt_fertig', '1'); break; }
+        }
       }
     } catch (e) {}
     // 2) Verkaeufe je THOR-Adresse -- NUR wo heute weniger als 99 % der Forderung da ist (08.12.2026:
@@ -4164,7 +4183,7 @@ async function handleStats(request, env, ctx) {
                   <span style="font-size:13px;">${name}<br><span class="tile-hint" style="margin:0; font-size:11px;">${hilfe}</span></span>
                   <span style="font-weight:700; text-align:right;">${(K[k][0] / ges * 100).toFixed(0)} %</span>
                   <span class="tile-hint" style="margin:0; text-align:right; min-width:92px;">${f(K[k][0])} addr. · ${(K[k][1] / gesT * 100).toFixed(0)} % TCY</span></div>`).join('') +
-                `<div class="tile-hint">${f(V.thorAdressen)} receiving THOR addresses from ${f(V.claims)} claims (${f(V.l1)} L1 addresses)${V.claimsFertig ? '' : ' · still collecting claims…'}${V.stcyGefunden ? '' : ' · sTCY not found, Rujira holders count as “moved”'}${V.lauf ? `<br>Collector, last run ${new Date(V.lauf.at).toISOString().slice(11, 16)} UTC: ${V.lauf.geprueft != null ? f(V.lauf.geprueft) + ' addresses checked, ' + f(V.lauf.offen) + ' still waiting' : ''}${V.lauf.fehler ? ' · error: ' + String(V.lauf.fehler).replace(/[<>&]/g, '') : ''}` : ''}</div></div>`;
+                `<div class="tile-hint">${geclaimtAdr ? `<b style="color:#fff;">Claims found for ${f(V.l1)} of ${f(geclaimtAdr)} claiming addresses (${Math.min(100, Math.round(100 * V.l1 / geclaimtAdr))} %)</b> · ` : ''}${f(V.thorAdressen)} receiving THOR addresses from ${f(V.claims)} claims (${f(V.l1)} L1 addresses)${V.claimsFertig ? '' : ' · still collecting claims…'}${V.stcyGefunden ? '' : ' · sTCY not found, Rujira holders count as “moved”'}${V.lauf ? `<br>Collector, last run ${new Date(V.lauf.at).toISOString().slice(11, 16)} UTC: ${V.lauf.geprueft != null ? f(V.lauf.geprueft) + ' addresses checked, ' + f(V.lauf.offen) + ' still waiting' : ''}${V.lauf.fehler ? ' · error: ' + String(V.lauf.fehler).replace(/[<>&]/g, '') : ''}` : ''}</div></div>`;
             } else {
               out += tile('m-tf-verh', 'What claimants did', V.claims ? f(V.claims) + ' claims' : '…', 'collector is reading all TCY claims from Midgard – first results in a few hours');
             }
