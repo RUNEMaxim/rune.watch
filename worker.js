@@ -3081,6 +3081,18 @@ async function rwThorfiSchritt(env) {
     await rwThorfiSetze(env, 'sperre', 0).catch(() => {});
   }
 }
+// Kurse zum Pausentag (24.01.2025): die Forderungen wurden zu diesen Kursen in Dollar umgerechnet
+// (Tageskurse laut Marktberichten; die Pool-Kurse an der Pause-Hoehe koennen leicht abweichen).
+const RW_THORFI_KURS_PAUSE = { BTC: 104454, ETH: 3367.24 };
+let RW_THORFI_KURSE = { at: 0, v: null };
+async function rwThorfiKurse() {
+  if (RW_THORFI_KURSE.v && Date.now() - RW_THORFI_KURSE.at < 300000) return RW_THORFI_KURSE.v;
+  const T = getThornodeBases(), p = async (pool) => { const j = await fetchFromBases(T, '/thorchain/pool/' + pool).catch(() => null); const v = Number(j && j.asset_tor_price) / 1e8; return v > 0 ? v : null; };
+  const [tcy, btc, eth] = await Promise.all([p('THOR.TCY'), p('BTC.BTC'), p('ETH.ETH')]);
+  const v = { tcy, btc, eth, at: Date.now() };
+  if (tcy || btc || eth) RW_THORFI_KURSE = { at: Date.now(), v };
+  return v;
+}
 // Alle Besitzer eines Tokens mit Menge (Bank-Modul, seitenweise)
 async function rwDenomBesitzer(denom, maxSeiten) {
   const T = getThornodeBases(), map = new Map();
@@ -3413,6 +3425,8 @@ async function handleStats(request, env, ctx) {
   // MARKT (THORChain-Adressen, Bonder, TCY ...) als dritte Seite (gewuenscht): aus dem 12-h-Speicher von
   // /analyse/markt; fehlt er oder ist er aelter als 24 h, wird er hier neu gerechnet (~10-25 s).
   let markt = null;
+  // Live-Kurse fuer das THORFi-Break-even-Tool (TCY, BTC, ETH aus den THORChain-Pools, 5 Min. gemerkt)
+  const thorfiKurse = await rwThorfiKurse().catch(() => null);
   try {
     await env.DB.prepare('CREATE TABLE IF NOT EXISTS markt_cache (k TEXT PRIMARY KEY, v TEXT, at INTEGER)').run();
     const c = await env.DB.prepare('SELECT v, at FROM markt_cache WHERE k = ?').bind('markt').first();
@@ -4022,6 +4036,47 @@ async function handleStats(request, env, ctx) {
                   <div class="tile-hint" style="display:flex; justify-content:space-between; margin-top:2px;"><span>${tag(A.seit)}</span><span>cumulative distributions per TCY ($)</span><span>${usd(A.usdJeTcy, 3)}</span></div>`;
               })() : ''}
             </div>`;
+          }
+          // BREAK-EVEN-TOOL (gewuenscht: "bei wie viel Dollar muss BTC stehen bei einem TCY-Preis von 10c ...
+          // das sich jeweils anpasst und sagt, wann die kompletten Schulden beglichen werden koennten")
+          {
+            const K = thorfiKurse || {}, d0 = A ? A.usdJeTcy : 0, tempo0 = A && A.usdJeTcyTag30 ? A.usdJeTcyTag30 * 30.4375 : 0;
+            const daten = { pause: RW_THORFI_KURS_PAUSE, dist: d0 };
+            const feld = (id, label, wert, schritt) => `<label style="display:flex; flex-direction:column; gap:4px; font-size:11px; color:#9a9a9a; font-weight:600;">${label}
+              <input id="${id}" type="number" inputmode="decimal" step="${schritt}" value="${wert == null ? '' : wert}" style="background:#121212; border:1px solid rgba(255,255,255,.12); border-radius:10px; padding:9px 10px; color:#fff; font:700 15px/1 Figtree, Inter, system-ui, sans-serif; width:100%; box-sizing:border-box;"></label>`;
+            out += `<div class="tile wide" id="tf-tool">
+              <div class="tile-label" style="margin-top:0; margin-bottom:4px;">Break-even tool</div>
+              <div class="tile-hint" style="margin:0 0 12px;">Claims were converted at the 24 Jan 2025 prices (BTC $${RW_THORFI_KURS_PAUSE.BTC.toLocaleString('en-US')}, ETH $${RW_THORFI_KURS_PAUSE.ETH.toLocaleString('en-US')}). Change any value – everything updates.</div>
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px; margin-bottom:12px;">
+                ${feld('tf-tcy', 'TCY price ($)', K.tcy != null ? +K.tcy.toFixed(4) : (Z.tcyPreis != null ? Z.tcyPreis : 0.1), '0.001')}
+                ${feld('tf-tempo', 'Distributions per month ($ per TCY)', +tempo0.toFixed(4), '0.001')}
+                ${feld('tf-btc', 'BTC price now ($)', K.btc != null ? Math.round(K.btc) : '', '100')}
+                ${feld('tf-eth', 'ETH price now ($)', K.eth != null ? Math.round(K.eth) : '', '10')}
+              </div>
+              <div id="tf-out"></div>
+              <div class="tile-hint" style="margin-top:10px;">Value per TCY = distributions so far ($${(d0 || 0).toFixed(3)}) + TCY price. Break-even = price on 24 Jan 2025 × value per TCY: at that coin price, today’s TCY plus distributions buy back exactly the coins that were lost. Dates assume today’s TCY and coin prices stay the same and distributions continue at the entered pace. Not financial advice.</div>
+            </div>
+            <script>(function(){
+              var D=${JSON.stringify(daten)},$=function(i){return document.getElementById(i)};
+              var usd=function(x){return x==null||!isFinite(x)?'—':'$'+(x>=1000?Math.round(x).toLocaleString('en-US'):x.toFixed(x<10?3:2))};
+              var wann=function(fehlt,proTag){if(!(fehlt>0))return null;if(!(proTag>0))return 'never at this pace';var t=fehlt/proTag;var dt=new Date(Date.now()+t*864e5);return (t<60?Math.round(t)+' days':t<730?Math.round(t/30.4)+' months':(t/365).toFixed(1)+' years')+' ('+dt.toLocaleDateString('en-GB',{month:'short',year:'numeric'})+')'};
+              var zeile=function(titel,haupt,farbe,unter){return '<div style="background:rgba(0,0,0,.25);border-radius:12px;padding:10px 12px;margin-bottom:8px;"><div style="display:flex;justify-content:space-between;gap:8px;align-items:baseline;"><span style="font-size:13px;font-weight:700;">'+titel+'</span><span style="font-size:16px;font-weight:800;color:'+farbe+';">'+haupt+'</span></div><div class="tile-hint" style="margin:4px 0 0;">'+unter+'</div></div>'};
+              function upd(){
+                var tcy=parseFloat($('tf-tcy').value)||0,tempo=parseFloat($('tf-tempo').value)||0,proTag=tempo/30.4375;
+                var wert=(D.dist||0)+tcy,h='';
+                [['BTC',parseFloat($('tf-btc').value)],['ETH',parseFloat($('tf-eth').value)]].forEach(function(c){
+                  var p0=D.pause[c[0]],be=p0*wert,jetzt=c[1];
+                  if(!(jetzt>0)){h+=zeile(c[0]+' break-even',usd(be),'#fff','made whole in '+c[0]+' if '+c[0]+' is at or below this price');return}
+                  var noetig=jetzt/p0,fehlt=noetig-wert;
+                  if(fehlt<=0)h+=zeile(c[0]+' break-even',usd(be),'#4ADE80','✓ '+c[0]+' is at '+usd(jetzt)+' – today’s TCY plus distributions buy back more than the original '+c[0]);
+                  else h+=zeile(c[0]+' break-even',usd(be),'#FACC15',c[0]+' would have to fall '+((1-be/jetzt)*100).toFixed(0)+' % from '+usd(jetzt)+' · at today’s '+c[0]+' price reached in '+wann(fehlt,proTag));
+                });
+                var fehltUsd=1-wert;
+                h+=zeile('Full debt repaid in $',fehltUsd<=0?'✓ reached':usd(wert)+' of $1','#fff',fehltUsd<=0?'value per TCY is at or above the $1 owed':'all claims fully repaid in dollars in '+wann(fehltUsd,proTag)+(tcy>0?' · distributions alone: '+wann(1-(D.dist||0),proTag):''));
+                $('tf-out').innerHTML=h;
+              }
+              ['tf-tcy','tf-tempo','tf-btc','tf-eth'].forEach(function(i){$(i).addEventListener('input',upd)});upd();
+            })();</script>`;
           }
           out += tile('m-tf-claim', 'Claimed', pct(geclaimtTcy, Z.summe), O ? `${usd(geclaimtTcy)} of ${usd(Z.summe)} · ${f(geclaimtAdr)} of ${f(Z.adressen)} addresses` : 'claim list not available');
           out += tile('m-tf-open', 'Never claimed', O ? usd(O.tcy) : '—', O ? `${f(O.adressen)} addresses · ${pct(O.tcy, Z.summe)} of all TCY` : '');
