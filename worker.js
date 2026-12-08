@@ -3031,7 +3031,8 @@ async function rwThorfiSchritt(env) {
   const jetzt = Date.now(), sperre = Number(await rwThorfiState(env, 'sperre') || 0), pause = Number(await rwThorfiState(env, 'pause_bis') || 0);
   if (jetzt < sperre || jetzt < pause) return;
   await rwThorfiSetze(env, 'sperre', jetzt + 58000);
-  const M = getMidgardBases(), t0 = Date.now(), BUDGET = 45000;
+  // Rechenzeit des Minuten-Takts teilt sich der Sammler mit anderen Aufgaben -> kurze Laeufe (~20 s)
+  const M = getMidgardBases(), t0 = Date.now(), BUDGET = 20000;
   let fehler = 0;
   try {
     // 1) Claims einsammeln: neueste Seite immer (neue Claims), danach rueckwaerts weiter bis zum ersten
@@ -3062,7 +3063,7 @@ async function rwThorfiSchritt(env) {
       if (!(await rwThorfiState(env, 'claims_fertig'))) {
         let token = await rwThorfiState(env, 'claims_token');
         if (!token) token = await seite(null);
-        for (let i = 0; i < 20 && token && Date.now() - t0 < 25000; i++) {
+        for (let i = 0; i < 20 && token && Date.now() - t0 < 10000; i++) {
           token = await seite(token);
           await rwThorfiSetze(env, 'claims_token', token || '');
         }
@@ -3073,12 +3074,7 @@ async function rwThorfiSchritt(env) {
     //    vorher wurden auch die Halter geprueft, die Verdachtsfaelle kamen kaum dran). Halter werden ohne
     //    Abfrage als geprueft vermerkt (in 7 Tagen erneut). Ohne Asset-Filter (Midgard nahm "THOR.TCY"
     //    vermutlich nicht an): alle Aktionen der Adresse, TCY-Abgaenge selbst herausgesucht.
-    const [stake, wallet, stcy] = await Promise.all([
-      fetchFromBases(getThornodeBases(), '/thorchain/tcy_stakers').then((st) => { const m = new Map(); for (const x of ((st && (st.tcy_stakers || st)) || [])) m.set(String(x.address || '').toLowerCase(), Number(x.amount || 0) / 1e8); return m; }).catch(() => null),
-      rwDenomBesitzer('tcy', 5).catch(() => null),
-      rwDenomBesitzer('x/staking-tcy', 3).catch(() => new Map()),
-    ]);
-    if (!stake || !wallet) throw new Error('Bestand nicht abrufbar');
+    const { stake, wallet, stcy } = await rwThorfiBestand();
     const kand = await env.DB.prepare(`SELECT c.thor, SUM(c.tcy) AS tcy FROM thorfi_claim c LEFT JOIN thorfi_adr a ON a.thor = c.thor
       WHERE a.thor IS NULL OR a.geprueft < ? GROUP BY c.thor LIMIT 20000`).bind(jetzt - 7 * 864e5).all();
     const halter = [], warte = [];
@@ -3113,6 +3109,13 @@ async function rwThorfiSchritt(env) {
     };
     await Promise.all([pruefe(), pruefe(), pruefe(), pruefe()]);
     await rwThorfiSetze(env, 'letzter_lauf', JSON.stringify({ at: jetzt, geprueft, halter: halter.length, offen: warte.length, fehler: letzterFehler }));
+    // Auswertung alle 5 Minuten selbst speichern: die Statistik-Seite liest sie direkt (unabhaengig von der
+    // grossen Markt-Neuberechnung, die im Hintergrund oft nicht fertig wurde)
+    if (jetzt - Number(await rwThorfiState(env, 'verhalten_at') || 0) > 300000) {
+      const vh = await rwThorfiVerhalten(env, stake);
+      await rwThorfiSetze(env, 'verhalten', JSON.stringify(vh));
+      await rwThorfiSetze(env, 'verhalten_at', jetzt);
+    }
   } catch (e) {
     await rwThorfiSetze(env, 'letzter_lauf', JSON.stringify({ at: jetzt, fehler: String(e && e.message || e).slice(0, 140) })).catch(() => {});
   } finally {
@@ -3145,7 +3148,22 @@ async function rwDenomBesitzer(denom, maxSeiten) {
   return map;
 }
 // Auswertung fuer die Statistik: je THOR-Adresse geclaimt vs. heute noch da vs. verkauft
-async function rwThorfiVerhalten(env, stake) {
+// Bestand je Adresse (gestakt, Wallet, sTCY bei Rujira) -- 10 Minuten im Speicher, damit der Sammler
+// nicht jede Minute mehrere grosse Listen laden und auswerten muss (Rechenzeit des Minuten-Takts).
+let RW_THORFI_BESTAND = { at: 0, v: null };
+async function rwThorfiBestand() {
+  if (RW_THORFI_BESTAND.v && Date.now() - RW_THORFI_BESTAND.at < 600000) return RW_THORFI_BESTAND.v;
+  const [stake, wallet, stcy] = await Promise.all([
+    fetchFromBases(getThornodeBases(), '/thorchain/tcy_stakers').then((st) => { const m = new Map(); for (const x of ((st && (st.tcy_stakers || st)) || [])) { const v = Number(x.amount || 0) / 1e8; if (v > 0) m.set(String(x.address || '').toLowerCase(), v); } return m; }).catch(() => null),
+    rwDenomBesitzer('tcy', 10).catch(() => null),
+    rwDenomBesitzer('x/staking-tcy', 5).catch(() => new Map()), // sTCY bei Rujira (falls der Token so heisst)
+  ]);
+  if (!stake || !wallet) throw new Error('Bestand nicht abrufbar');
+  const v = { stake, wallet, stcy };
+  RW_THORFI_BESTAND = { at: Date.now(), v };
+  return v;
+}
+async function rwThorfiVerhalten(env, stakeAlt) {
   await rwThorfiTabellen(env);
   const rows = await env.DB.prepare('SELECT c.thor, SUM(c.tcy) AS tcy, COUNT(*) AS n, a.verkauft, a.gesendet, a.geprueft FROM thorfi_claim c LEFT JOIN thorfi_adr a ON a.thor = c.thor GROUP BY c.thor').all();
   const liste = rows.results || [];
@@ -3154,8 +3172,9 @@ async function rwThorfiVerhalten(env, stake) {
   const v = { claims: claims ? claims.n : 0, l1: claims ? claims.l1 : 0, thorAdressen: liste.length, claimsFertig: fertig };
   try { v.lauf = JSON.parse(await rwThorfiState(env, 'letzter_lauf') || 'null'); } catch (e) {}
   if (!liste.length) return v;
-  const wallet = await rwDenomBesitzer('tcy', 10);
-  const stcy = await rwDenomBesitzer('x/staking-tcy', 5); // sTCY bei Rujira (falls der Token so heisst)
+  let B = null; try { B = await rwThorfiBestand(); } catch (e) {}
+  const stake = (B && B.stake) || stakeAlt || new Map(), wallet = (B && B.wallet) || new Map(), stcy = (B && B.stcy) || new Map();
+  v.at = Date.now();
   const kat = { gehalten: [0, 0], teil: [0, 0], alles: [0, 0], verschoben: [0, 0], offen: [0, 0] };
   let geprueft = 0, ohneMenge = 0;
   for (const r of liste) {
@@ -3467,6 +3486,9 @@ async function handleStats(request, env, ctx) {
   let markt = null;
   // Live-Kurse fuer das THORFi-Break-even-Tool (TCY, BTC, ETH aus den THORChain-Pools, 5 Min. gemerkt)
   const thorfiKurse = await rwThorfiKurse().catch(() => null);
+  // THORFi-Auswertung des Sammlers (alle 5 Min. gespeichert) direkt aus D1
+  let thorfiVerhalten = null;
+  try { await rwThorfiTabellen(env); thorfiVerhalten = JSON.parse(await rwThorfiState(env, 'verhalten') || 'null'); } catch (e) {}
   try {
     await env.DB.prepare('CREATE TABLE IF NOT EXISTS markt_cache (k TEXT PRIMARY KEY, v TEXT, at INTEGER)').run();
     const c = await env.DB.prepare('SELECT v, at FROM markt_cache WHERE k = ?').bind('markt').first();
@@ -3475,9 +3497,8 @@ async function handleStats(request, env, ctx) {
     if (c) markt = JSON.parse(c.v);
     // Auch sofort neu rechnen, wenn der Stand noch aus der Zeit vor dem 08.12.2026 stammt (ohne
     // bonder.eingetragen): sonst zaehlten rune.watch-Bonder und ihr Anteil noch Adressen mit 0 Bond.
-    if (!c || Date.now() - c.at >= 24 * 3600e3 || !(markt && markt.bonder && markt.bonder.eingetragen != null) || !(markt && markt.thorfi && markt.thorfi.verhalten)
-      // solange der THORFi-Sammler noch arbeitet: alle 15 Minuten neu, damit der Fortschritt sichtbar ist
-      || (Date.now() - c.at >= 900e3 &&(() => { const V = markt.thorfi.verhalten; return !V.claimsFertig || !V.kategorien || V.kategorien.offen[0] > 0; })())) {
+    if (!c || Date.now() - c.at >= 24 * 3600e3 || !(markt && markt.bonder && markt.bonder.eingetragen != null) || !(markt && markt.thorfi)) {
+      // (Den Fortschritt des THORFi-Sammlers liest die Seite seit 08.12.2026 direkt aus D1, siehe thorfiVerhalten.)
       const u = new URL(request.url); u.pathname = '/analyse/markt'; u.searchParams.set('neu', '1'); u.searchParams.set('format', 'json');
       const neu = handleMarkt(new Request(u.toString()), env).catch(() => null);
       if (ctx && ctx.waitUntil) ctx.waitUntil(neu);
@@ -4131,7 +4152,7 @@ async function handleStats(request, env, ctx) {
               }).join('') + `</div>`;
           }
           // Was die Betroffenen mit ihren TCY gemacht haben
-          const V = Z.verhalten;
+          const V = thorfiVerhalten && (!Z.verhalten || !Z.verhalten.at || (thorfiVerhalten.at || 0) >= Z.verhalten.at) ? thorfiVerhalten : Z.verhalten;
           if (V && !V.fehler) {
             if (V.kategorien) {
               const K = V.kategorien, ges = Object.values(K).reduce((a, x) => a + x[0], 0) || 1, gesT = Object.values(K).reduce((a, x) => a + x[1], 0) || 1;
