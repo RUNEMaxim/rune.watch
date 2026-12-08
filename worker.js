@@ -3195,6 +3195,9 @@ async function rwThorfiVerhalten(env, stakeAlt) {
   const stake = (B && B.stake) || stakeAlt || new Map(), wallet = (B && B.wallet) || new Map(), stcy = (B && B.stcy) || new Map();
   v.at = Date.now();
   const kat = { gehalten: [0, 0], teil: [0, 0], alles: [0, 0], verschoben: [0, 0], offen: [0, 0] };
+  // Nach Groesse der Forderung (gewuenscht: "wie viel von den 30 % waren Wale?"), je THOR-Adresse
+  const GR = [1e3, 1e4, 1e5, 1e6];
+  const gross = [0, 1, 2, 3, 4].map(() => ({ n: 0, tcy: 0, kat: { gehalten: [0, 0], teil: [0, 0], alles: [0, 0], verschoben: [0, 0], offen: [0, 0] } }));
   let geprueft = 0, ohneMenge = 0;
   for (const r of liste) {
     const c = Number(r.tcy) || 0;
@@ -3211,7 +3214,9 @@ async function rwThorfiVerhalten(env, stakeAlt) {
       else k = 'verschoben';
     }
     kat[k][0]++; kat[k][1] += c;
+    const g = gross[GR.filter((x) => c >= x).length]; g.n++; g.tcy += c; g.kat[k][0]++; g.kat[k][1] += c;
   }
+  v.nachGroesse = gross.map((g) => ({ n: g.n, tcy: Math.round(g.tcy), kat: Object.fromEntries(Object.entries(g.kat).map(([k, [n, s]]) => [k, [n, Math.round(s)]])) }));
   v.kategorien = Object.fromEntries(Object.entries(kat).map(([k, [n, s]]) => [k, [n, Math.round(s)]]));
   v.ohneMenge = ohneMenge; v.stcyGefunden = stcy.size > 0;
   return v;
@@ -4184,6 +4189,30 @@ async function handleStats(request, env, ctx) {
                   <span style="font-weight:700; text-align:right;">${(K[k][0] / ges * 100).toFixed(0)} %</span>
                   <span class="tile-hint" style="margin:0; text-align:right; min-width:92px;">${f(K[k][0])} addr. · ${(K[k][1] / gesT * 100).toFixed(0)} % TCY</span></div>`).join('') +
                 `<div class="tile-hint">${geclaimtAdr ? `<b style="color:#fff;">Claims found for ${f(V.l1)} of ${f(geclaimtAdr)} claiming addresses (${Math.min(100, Math.round(100 * V.l1 / geclaimtAdr))} %)</b> · ` : ''}${f(V.thorAdressen)} receiving THOR addresses from ${f(V.claims)} claims (${f(V.l1)} L1 addresses)${V.claimsFertig ? '' : ' · still collecting claims…'}${V.stcyGefunden ? '' : ' · sTCY not found, Rujira holders count as “moved”'}${V.lauf ? `<br>Collector, last run ${new Date(V.lauf.at).toISOString().slice(11, 16)} UTC: ${V.lauf.geprueft != null ? f(V.lauf.geprueft) + ' addresses checked, ' + f(V.lauf.offen) + ' still waiting' : ''}${V.lauf.fehler ? ' · error: ' + String(V.lauf.fehler).replace(/[<>&]/g, '') : ''}` : ''}</div></div>`;
+              // Nach Groesse der Forderung: wer hat verkauft? (Wale = ab $100k Forderung)
+              if (V.nachGroesse && V.nachGroesse.some((g) => g.n)) {
+                const G = V.nachGroesse, namen = ['< $1k', '$1k–10k', '$10k–100k', '$100k–1M', '> $1M'];
+                const farben = { gehalten: '#4ADE80', teil: '#FACC15', alles: '#F87171', verschoben: '#94A3B8', offen: 'rgba(255,255,255,0.25)' };
+                const verk = (g) => g.kat.alles[1] + g.kat.teil[1];
+                const verkGes = G.reduce((a, g) => a + verk(g), 0) || 1;
+                const wale = G.slice(3), waleN = wale.reduce((a, g) => a + g.n, 0);
+                const waleAlles = wale.reduce((a, g) => a + g.kat.alles[0], 0), waleTeil = wale.reduce((a, g) => a + g.kat.teil[0], 0), waleHalt = wale.reduce((a, g) => a + g.kat.gehalten[0], 0);
+                const alleAlles = G.reduce((a, g) => a + g.kat.alles[0], 0) || 1;
+                out += `<div class="tile wide"><div class="tile-label" style="margin-top:0; margin-bottom:10px;">Who sold? By size of claim</div>` +
+                  G.map((g, i) => {
+                    if (!g.n) return '';
+                    const q = (k) => g.kat[k][0] / g.n;
+                    const verkauftQ = (g.kat.alles[0] + g.kat.teil[0]) / g.n;
+                    return `<div style="display:grid; grid-template-columns:78px 1fr 64px; gap:8px; align-items:center; margin-bottom:8px;">
+                      <div style="font-size:12px; font-weight:700;">${namen[i]}<div class="tile-hint" style="margin:0; font-size:10.5px;">${f(g.n)} addr.</div></div>
+                      <div style="display:flex; height:12px; border-radius:6px; overflow:hidden; background:rgba(255,255,255,0.06);">${['gehalten', 'teil', 'alles', 'verschoben', 'offen'].map((k) => q(k) ? `<div style="width:${(q(k) * 100).toFixed(2)}%; background:${farben[k]};"></div>` : '').join('')}</div>
+                      <div style="text-align:right; font-size:12px;"><b style="color:#F87171;">${Math.round(verkauftQ * 100)} %</b><div class="tile-hint" style="margin:0; font-size:10.5px;">sold</div></div>
+                    </div>`;
+                  }).join('') +
+                  `<div class="tile-hint">Bars: share of addresses (green holding · yellow sold part · red sold all · grey moved). “Sold” = sold all or part.</div>` +
+                  (waleN ? `<div class="tile-hint" style="margin-top:6px;"><b style="color:#fff;">Whales (claim ≥ $100k): ${f(waleN)} addresses</b> · ${f(waleHalt)} still holding, ${f(waleTeil)} sold part, ${f(waleAlles)} sold all · they are ${Math.round(100 * waleAlles / alleAlles)} % of all “sold all” addresses but ${Math.round(100 * wale.reduce((a, g) => a + verk(g), 0) / verkGes)} % of the TCY claimed by sellers.</div>` : '') +
+                  `</div>`;
+              }
             } else {
               out += tile('m-tf-verh', 'What claimants did', V.claims ? f(V.claims) + ' claims' : '…', 'collector is reading all TCY claims from Midgard – first results in a few hours');
             }
