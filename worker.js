@@ -3025,15 +3025,21 @@ const rwTcyMenge = (seite) => {
 async function rwThorfiSchritt(env) {
   if (!env || !env.DB) return;
   await rwThorfiTabellen(env);
-  // hoechstens ein Lauf alle 2 Minuten, nie zwei gleichzeitig
-  const jetzt = Date.now(), sperre = Number(await rwThorfiState(env, 'sperre') || 0);
-  if (jetzt < sperre) return;
-  await rwThorfiSetze(env, 'sperre', jetzt + 110000);
-  const M = getMidgardBases(), t0 = Date.now();
+  // 08.12.2026 SCHNELLER (gewuenscht): jede Minute ein Lauf (nie zwei gleichzeitig), bis ~45 s je Lauf,
+  // Claims seitenweise mit einem Datenbankbefehl je 20 Zeilen, Verkaeufe sofort und 4 Adressen parallel.
+  // Drosselt Midgard (Fehler), 3 Minuten Pause.
+  const jetzt = Date.now(), sperre = Number(await rwThorfiState(env, 'sperre') || 0), pause = Number(await rwThorfiState(env, 'pause_bis') || 0);
+  if (jetzt < sperre || jetzt < pause) return;
+  await rwThorfiSetze(env, 'sperre', jetzt + 58000);
+  const M = getMidgardBases(), t0 = Date.now(), BUDGET = 45000;
+  let fehler = 0;
   try {
     // 1) Claims einsammeln: neueste Seite immer (neue Claims), danach rueckwaerts weiter bis zum ersten
     const seite = async (token) => {
-      const j = await fetchFromBases(M, `/actions?type=tcy_claim&limit=50${token ? `&nextPageToken=${token}` : ''}`);
+      let j;
+      try { j = await fetchFromBases(M, `/actions?type=tcy_claim&limit=50${token ? `&nextPageToken=${token}` : ''}`); }
+      catch (e) { fehler++; throw e; }
+      const zeilen = [];
       for (const act of (j && j.actions) || []) {
         const txt = JSON.stringify(act);
         const m = txt.match(/tcy[:=](thor1[0-9a-z]{38,58})/i);
@@ -3042,28 +3048,38 @@ async function rwThorfiSchritt(env) {
         let tcy = rwTcyMenge(act.out) || rwTcyMenge(act.in);
         if (!tcy && act.metadata) { const mm = JSON.stringify(act.metadata).match(/"(?:tcyAmount|tcy_amount|amount)"\s*:\s*"?(\d+)/); if (mm) tcy = Number(mm[1]) / 1e8; }
         const ms = Math.round(Number(act.date) / 1e6) || null;
-        if (thor) await env.DB.prepare('INSERT OR IGNORE INTO thorfi_claim (txid, l1, thor, tcy, at) VALUES (?, ?, ?, ?, ?)').bind(txid, l1, thor, tcy || null, ms).run();
+        if (thor) zeilen.push([txid, l1, thor, tcy || null, ms]);
+      }
+      // je 20 Zeilen ein Befehl (D1 erlaubt hoechstens 100 Platzhalter je Befehl)
+      for (let i = 0; i < zeilen.length; i += 20) {
+        const teil = zeilen.slice(i, i + 20);
+        await env.DB.prepare('INSERT OR IGNORE INTO thorfi_claim (txid, l1, thor, tcy, at) VALUES ' + teil.map(() => '(?, ?, ?, ?, ?)').join(', ')).bind(...teil.flat()).run();
       }
       return (j && j.meta && j.meta.nextPageToken) || null;
     };
-    await seite(null);
-    if (!(await rwThorfiState(env, 'claims_fertig'))) {
-      let token = await rwThorfiState(env, 'claims_token');
-      if (!token) token = await seite(null);
-      for (let i = 0; i < 8 && token && Date.now() - t0 < 20000; i++) token = await seite(token);
-      await rwThorfiSetze(env, 'claims_token', token || '');
-      if (!token) await rwThorfiSetze(env, 'claims_fertig', '1');
-    }
-    // 2) Verkaeufe je THOR-Adresse: Swaps mit TCY als Eingang, Sends von TCY (erst wenn alle Claims da sind;
-    //    danach jede Adresse alle 7 Tage neu)
-    if (await rwThorfiState(env, 'claims_fertig')) {
-      const faellig = await env.DB.prepare(`SELECT DISTINCT c.thor FROM thorfi_claim c LEFT JOIN thorfi_adr a ON a.thor = c.thor
-        WHERE a.thor IS NULL OR a.geprueft < ? LIMIT 12`).bind(jetzt - 7 * 864e5).all();
-      for (const r of (faellig.results || [])) {
-        if (Date.now() - t0 > 22000) break;
+    try {
+      await seite(null);
+      if (!(await rwThorfiState(env, 'claims_fertig'))) {
+        let token = await rwThorfiState(env, 'claims_token');
+        if (!token) token = await seite(null);
+        for (let i = 0; i < 20 && token && Date.now() - t0 < 25000; i++) {
+          token = await seite(token);
+          await rwThorfiSetze(env, 'claims_token', token || '');
+        }
+        if (!token) await rwThorfiSetze(env, 'claims_fertig', '1');
+      }
+    } catch (e) {}
+    // 2) Verkaeufe je THOR-Adresse: Swaps mit TCY als Eingang, Sends von TCY -- sofort, 4 parallel;
+    //    danach jede Adresse alle 7 Tage neu
+    const faellig = await env.DB.prepare(`SELECT DISTINCT c.thor FROM thorfi_claim c LEFT JOIN thorfi_adr a ON a.thor = c.thor
+      WHERE a.thor IS NULL OR a.geprueft < ? LIMIT 24`).bind(jetzt - 7 * 864e5).all();
+    const warte = [...(faellig.results || [])];
+    const pruefe = async () => {
+      while (warte.length && Date.now() - t0 < BUDGET && fehler < 3) {
+        const r = warte.shift();
         let verkauft = 0, gesendet = 0, token = null, ok = true;
         for (let i = 0; i < 6; i++) {
-          let j; try { j = await fetchFromBases(M, `/actions?address=${r.thor}&asset=THOR.TCY&limit=50${token ? `&nextPageToken=${token}` : ''}`); } catch (e) { ok = false; break; }
+          let j; try { j = await fetchFromBases(M, `/actions?address=${r.thor}&asset=THOR.TCY&limit=50${token ? `&nextPageToken=${token}` : ''}`); } catch (e) { ok = false; fehler++; break; }
           for (const act of (j && j.actions) || []) {
             const vonMir = (act.in || []).filter((t) => String(t.address || '').toLowerCase() === r.thor);
             const raus = rwTcyMenge(vonMir);
@@ -3076,8 +3092,10 @@ async function rwThorfiSchritt(env) {
         }
         if (ok) await env.DB.prepare('INSERT OR REPLACE INTO thorfi_adr (thor, verkauft, gesendet, geprueft) VALUES (?, ?, ?, ?)').bind(r.thor, verkauft, gesendet, jetzt).run();
       }
-    }
+    };
+    await Promise.all([pruefe(), pruefe(), pruefe(), pruefe()]);
   } finally {
+    if (fehler >= 3) await rwThorfiSetze(env, 'pause_bis', Date.now() + 180000).catch(() => {});
     await rwThorfiSetze(env, 'sperre', 0).catch(() => {});
   }
 }
@@ -3436,8 +3454,8 @@ async function handleStats(request, env, ctx) {
     // Auch sofort neu rechnen, wenn der Stand noch aus der Zeit vor dem 08.12.2026 stammt (ohne
     // bonder.eingetragen): sonst zaehlten rune.watch-Bonder und ihr Anteil noch Adressen mit 0 Bond.
     if (!c || Date.now() - c.at >= 24 * 3600e3 || !(markt && markt.bonder && markt.bonder.eingetragen != null) || !(markt && markt.thorfi && markt.thorfi.verhalten)
-      // solange der THORFi-Sammler noch arbeitet: stuendlich neu, damit der Fortschritt sichtbar ist
-      || (Date.now() - c.at >= 3600e3 && (() => { const V = markt.thorfi.verhalten; return !V.claimsFertig || !V.kategorien || V.kategorien.offen[0] > 0; })())) {
+      // solange der THORFi-Sammler noch arbeitet: alle 15 Minuten neu, damit der Fortschritt sichtbar ist
+      || (Date.now() - c.at >= 900e3 &&(() => { const V = markt.thorfi.verhalten; return !V.claimsFertig || !V.kategorien || V.kategorien.offen[0] > 0; })())) {
       const u = new URL(request.url); u.pathname = '/analyse/markt'; u.searchParams.set('neu', '1'); u.searchParams.set('format', 'json');
       const neu = handleMarkt(new Request(u.toString()), env).catch(() => null);
       if (ctx && ctx.waitUntil) ctx.waitUntil(neu);
