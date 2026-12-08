@@ -2852,6 +2852,9 @@ async function handleMarkt(request, env) {
     const rp = await fetchFromBases(getThornodeBases(), '/thorchain/rune_providers').catch(() => null);
     erg.runePool = Array.isArray(rp) ? { adressen: rp.filter(x => Number(x.units || x.deposit_amount || 0) > 0).length } : null;
   } catch (e) { erg.runePool = null; }
+  // THORFi-Rueckzahlung (gewuenscht: "wie viel TCY von den Betroffenen nach THORFi verlustfrei wurden
+  // und wie allgemein dort der Stand ist"): vor der RUNE-Zaehlung, damit das Zeitbudget reicht.
+  erg.thorfi = await rwThorfiRueckzahlung().catch((e) => ({ fehler: String(e && e.message || e) }));
   // RUNE zuletzt (groesste Liste), nur Konten ab 10 RUNE zaehlen als "Halter"
   erg.runeHalter = await zaehleDenom('rune', 10 * E8, 200).catch(() => null);
 
@@ -2886,6 +2889,113 @@ async function handleMarkt(request, env) {
   erg.dauerMs = Date.now() - t0;
   await env.DB.prepare('INSERT OR REPLACE INTO markt_cache (k, v, at) VALUES (?, ?, ?)').bind('markt', JSON.stringify(erg), Date.now()).run().catch(() => {});
   return marktAntwort(erg, url, env);
+}
+
+// ============================================================================================
+// THORFI-RUECKZAHLUNG (TCY). Grundlage:
+// - Die feste Forderungsliste zur Pause-Hoehe 19.562.016: 1 TCY je Dollar, je L1-Adresse (bzw. THOR-
+//   Adresse) und Asset. Zusammengefasst aus der offenen Liste von RUNE Tools / boone.tools
+//   (github.com/erebuskaimoros/boonetools, public/tcy_claims.json): 10.491 Adressen, 206.605.344 TCY.
+//   Ein Claim zahlt alle Eintraege einer Adresse auf einmal aus -> wer nicht mehr in
+//   /thorchain/tcy_claimers steht, hat geclaimt.
+// - Ausschuettung pro TCY: Midgard /tcy/distribution/<adresse> von Referenz-Adressen, deren
+//   gestakte Menge heute noch genau ihrer Forderung entspricht (geclaimt, nie veraendert) --
+//   dann ist RUNE je Tag / Forderung exakt die Ausschuettung pro gestaktem TCY.
+// - In Dollar zum RUNE-Kurs des jeweiligen Tages (Midgard /history/earnings), dazu der heutige
+//   TCY-Kurs (Pool THOR.TCY). Ausschuettungen + TCY-Kurs >= 1 $ heisst: wer geclaimt, gestakt und
+//   gehalten hat, ist verlustfrei.
+// ============================================================================================
+const RW_THORFI = {
+  summe: 206605344, adressen: 10491, pauseHoehe: 19562016,
+  grenzen: [100, 1e3, 1e4, 1e5, 1e6],
+  // je Groessenklasse der urspruenglichen Forderung: [Adressen, TCY]
+  klassen: [[4414, 82001], [2071, 806185], [2119, 7893627], [1490, 51388194], [366, 97059892], [31, 49375444]],
+  // Referenzen: groesste Forderungen mit THOR-Adresse [Adresse, Forderung in TCY]
+  refs: [['thor1dheycdevq39qlkxs2a6wuuzyn4aqxhve4qxtxt', 2110961.09], ['thor1ghkmnfz5fwkfq76xm9p33deuj465w5e0k0zr6a', 41604.53],
+    ['thor1y3yuvr9cl0yunnsuz0tpkaj87hn7xfuc3qzaq3', 20279.11], ['thor1cd55jtfzceh9nshvuruue4fuek8gaq938yu0yy', 16053.78],
+    ['thor1z6nmt4z2nc3r6yq4rawjv0rt9hzhgul2dz8rj8', 15480.15], ['thor14x532xaxj6sylewa8n465l2stu76kjuqvryhnu', 14332.84],
+    ['thor1nn0y5pwsq63rnfhwv20s4xccdlshh2xkka9w8k', 12534.79], ['thor1ne4gpj39es48jgdj8f3r594f5099qde6y0z30h', 11868.5],
+    ['thor1sdn8cytjucxesy72dr8x4mevzy2jusmq5qu25u', 10322.23], ['thor1rdcn9ypwemdg77r67juuuxcqefa6qc3uy2kxdm', 9559.74],
+    ['thor1qxtss49w3fhdmchh9adue6jjrnhawxjdca69xv', 8388.98], ['thor1cmzahftcmslqw325j7zg0jgtt3jupv8zydvlu8', 8123.55]],
+};
+async function rwThorfiRueckzahlung() {
+  const T = getThornodeBases(), M = getMidgardBases(), E8 = 1e8, R = RW_THORFI;
+  const klasse = (v) => R.grenzen.filter((g) => v >= g).length;
+  const r = { summe: R.summe, adressen: R.adressen, klassen: R.klassen };
+  // 1) offene Claims, je Adresse zusammengefasst
+  const cl = await fetchFromBases(T, '/thorchain/tcy_claimers').catch(() => null);
+  const cListe = cl && (cl.tcy_claimers || cl);
+  if (Array.isArray(cListe)) {
+    const offen = new Map();
+    for (const x of cListe) { const a = String(x.l1_address || x.address || '').toLowerCase(); if (a) offen.set(a, (offen.get(a) || 0) + Number(x.amount || 0) / E8); }
+    const ko = R.klassen.map(() => [0, 0]);
+    let summeOffen = 0;
+    for (const v of offen.values()) { const k = klasse(v); ko[k][0]++; ko[k][1] += v; summeOffen += v; }
+    r.offen = { adressen: offen.size, tcy: Math.round(summeOffen), klassen: ko.map(([n, s]) => [n, Math.round(s)]) };
+  }
+  // 2) Staking und Umlauf
+  const st = await fetchFromBases(T, '/thorchain/tcy_stakers').catch(() => null);
+  const sListe = (st && (st.tcy_stakers || st)) || [];
+  const stake = new Map();
+  if (Array.isArray(sListe)) {
+    let s = 0, n = 0;
+    for (const x of sListe) { const v = Number(x.amount || 0) / E8; if (v > 0) { stake.set(String(x.address || '').toLowerCase(), v); s += v; n++; } }
+    r.gestakt = { adressen: n, tcy: Math.round(s) };
+  }
+  try {
+    const sup = await fetchFromBases(T, '/cosmos/bank/v1beta1/supply/by_denom?denom=tcy');
+    const v = Number(sup && sup.amount && sup.amount.amount) / E8; if (v > 0) r.umlauf = Math.round(v);
+  } catch (e) {}
+  // 3) TCY-Kurs
+  try {
+    const p = await fetchFromBases(T, '/thorchain/pool/THOR.TCY');
+    const v = Number(p && p.asset_tor_price) / E8; if (v > 0) r.tcyPreis = +v.toFixed(5);
+  } catch (e) {}
+  // 4) Ausschuettung pro TCY aus unveraenderten Referenz-Adressen
+  const refs = R.refs.filter(([a, c]) => stake.has(a) && Math.abs(stake.get(a) - c) / c < 0.005).slice(0, 4);
+  r.referenzen = refs.length;
+  const proTag = new Map(); // Tag (YYYY-MM-DD) -> [Summe RUNE je TCY, Anzahl Referenzen]
+  for (const [a, c] of refs) {
+    const d = await fetchFromBases(M, '/tcy/distribution/' + a).catch(() => null);
+    for (const x of (d && d.distributions) || []) {
+      let t = Number(x.date); if (!(t > 0)) continue; if (t < 1e12) t *= 1000;
+      const tag = new Date(t).toISOString().slice(0, 10), v = Number(x.amount || 0) / E8 / c;
+      const o = proTag.get(tag) || [0, 0]; o[0] += v; o[1]++; proTag.set(tag, o);
+    }
+  }
+  if (proTag.size) {
+    // 5) RUNE-Kurs je Tag (Midgard, bis zu 2 x 400 Tage)
+    const kurs = new Map();
+    let bis = null;
+    for (let i = 0; i < 2; i++) {
+      const e = await fetchFromBases(M, '/history/earnings?interval=day&count=400' + (bis ? '&to=' + bis : '')).catch(() => null);
+      const iv = (e && e.intervals) || [];
+      if (!iv.length) break;
+      for (const x of iv) { const p = parseFloat(x.runePriceUSD); if (p > 0) kurs.set(new Date(Number(x.startTime) * 1000).toISOString().slice(0, 10), p); }
+      bis = Number(iv[0].startTime);
+      if (iv.length < 400) break;
+    }
+    const tage = [...proTag.keys()].sort();
+    const jetztKurs = kurs.size ? kurs.get([...kurs.keys()].sort().pop()) : null;
+    let rune = 0, usd = 0;
+    const verlauf = [];
+    for (const tag of tage) {
+      const [s, n] = proTag.get(tag), v = s / n, p = kurs.get(tag) || jetztKurs || 0;
+      rune += v; usd += v * p;
+      verlauf.push([tag, +usd.toFixed(5)]);
+    }
+    const letzte30 = tage.slice(-30);
+    const usd30 = letzte30.reduce((a, tag) => { const [s, n] = proTag.get(tag); return a + s / n * (kurs.get(tag) || jetztKurs || 0); }, 0);
+    r.ausschuettung = {
+      seit: tage[0], tage: tage.length, runeJeTcy: +rune.toFixed(5), usdJeTcy: +usd.toFixed(5),
+      usdJeTcyTag30: letzte30.length ? +(usd30 / letzte30.length).toFixed(6) : null,
+      // fuer die Linie: hoechstens ~60 Punkte
+      verlauf: verlauf.filter((x, i) => i % Math.max(1, Math.ceil(verlauf.length / 60)) === 0 || i === verlauf.length - 1),
+    };
+  }
+  if (r.ausschuettung && r.tcyPreis != null) r.wertJeTcy = +(r.ausschuettung.usdJeTcy + r.tcyPreis).toFixed(4);
+  r.stand = new Date().toISOString();
+  return r;
 }
 
 function marktAntwort(erg, url, env) {
@@ -3182,7 +3292,7 @@ async function handleStats(request, env, ctx) {
     if (c) markt = JSON.parse(c.v);
     // Auch sofort neu rechnen, wenn der Stand noch aus der Zeit vor dem 08.12.2026 stammt (ohne
     // bonder.eingetragen): sonst zaehlten rune.watch-Bonder und ihr Anteil noch Adressen mit 0 Bond.
-    if (!c || Date.now() - c.at >= 24 * 3600e3 || !(markt && markt.bonder && markt.bonder.eingetragen != null)) {
+    if (!c || Date.now() - c.at >= 24 * 3600e3 || !(markt && markt.bonder && markt.bonder.eingetragen != null) || !(markt && markt.thorfi)) {
       const u = new URL(request.url); u.pathname = '/analyse/markt'; u.searchParams.set('neu', '1'); u.searchParams.set('format', 'json');
       const neu = handleMarkt(new Request(u.toString()), env).catch(() => null);
       if (ctx && ctx.waitUntil) ctx.waitUntil(neu);
@@ -3742,6 +3852,53 @@ async function handleStats(request, env, ctx) {
           ${tile('m-pool', 'RUNEPool', f(markt.runePool && markt.runePool.adressen), 'provider addresses')}
           ${tile('m-rune', 'RUNE accounts', f(markt.runeHalter && markt.runeHalter.adressenGesamt), f(markt.runeHalter && markt.runeHalter.abMindestmenge) + ' with \u2265 10 RUNE' + (markt.runeHalter && !markt.runeHalter.vollstaendig ? ' (counted part)' : ''))}
           ${tile('m-rwall', 'rune.watch addresses', f(rw.adressen), 'entered in rune.watch')}
+          ${(() => {
+            // THORFi-Rueckzahlung (TCY): Stand der Claims und wie weit ein TCY schon zurueckgezahlt ist
+            const Z = markt.thorfi;
+            if (!Z || Z.fehler) return '';
+            const usd = (x, d) => x == null ? '—' : '$' + (Math.abs(x) >= 1e6 ? (x / 1e6).toFixed(1) + 'M' : Math.abs(x) >= 1e3 ? (x / 1e3).toFixed(0) + 'k' : x.toFixed(d == null ? 2 : d));
+            const pct = (a, b) => a != null && b ? (100 * a / b).toFixed(1) + ' %' : '—';
+            const A = Z.ausschuettung, O = Z.offen;
+            const geclaimtTcy = O ? Z.summe - O.tcy : null, geclaimtAdr = O ? Z.adressen - O.adressen : null;
+            const tag = (d) => d ? new Date(d + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }) : '';
+            let out = '<div class="sec">THORFi repayment (TCY)</div>';
+            // Fortschritt pro TCY: Ausschuettungen + TCY-Kurs gegen 1 $
+            if (Z.wertJeTcy != null) {
+              const a = Math.min(1, A.usdJeTcy), p = Math.max(0, Math.min(1 - a, Z.tcyPreis));
+              const fehlt = Math.max(0, 1 - Z.wertJeTcy);
+              const tempo = A.usdJeTcyTag30, jahre = A.usdJeTcy < 1 && tempo > 0 ? (1 - A.usdJeTcy) / tempo / 365 : null;
+              out += `<div class="tile wide">
+                <div class="tile-label" style="margin-top:0; margin-bottom:8px;">Value per TCY for claimants who staked and held</div>
+                <div style="display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;"><div class="tile-value" style="font-size:34px;">$${Z.wertJeTcy.toFixed(2)}</div><div class="tile-hint" style="margin:0;">of $1.00 owed · ${fehlt > 0 ? '$' + fehlt.toFixed(2) + ' still missing' : 'made whole ✓'}</div></div>
+                <div style="display:flex; height:12px; border-radius:6px; overflow:hidden; background:rgba(255,255,255,0.08); margin:10px 0 6px;">
+                  <div style="width:${(a * 100).toFixed(1)}%; background:#4ADE80;" title="distributions"></div>
+                  <div style="width:${(p * 100).toFixed(1)}%; background:rgba(74,222,128,0.4);" title="TCY price"></div>
+                </div>
+                <div class="tile-hint" style="margin-top:0;"><span style="color:#4ADE80;">■</span> distributions ${usd(A.usdJeTcy, 3)} (${A.runeJeTcy.toFixed(3)} RUNE per TCY since ${tag(A.seit)}) · <span style="color:rgba(74,222,128,0.55);">■</span> TCY price ${usd(Z.tcyPreis, 3)}</div>
+                ${tempo ? `<div class="tile-hint">Pace (30 days): ${usd(tempo * 30, 3)} per TCY per month${jahre != null ? ` · distributions alone reach $1 in about ${jahre < 2 ? Math.round(jahre * 12) + ' months' : jahre.toFixed(1) + ' years'}` : ''}</div>` : ''}
+                ${A.verlauf && A.verlauf.length > 2 ? (() => {
+                  const W = 300, H = 50, mx = Math.max(...A.verlauf.map((x) => x[1]), 0.0001);
+                  const pts = A.verlauf.map((x, i) => `${(i / (A.verlauf.length - 1) * W).toFixed(1)},${(H - x[1] / mx * (H - 4) - 2).toFixed(1)}`).join(' ');
+                  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" style="width:100%; height:50px; margin-top:8px; display:block;"><polyline points="${pts}" fill="none" stroke="#4ADE80" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+                    <div class="tile-hint" style="display:flex; justify-content:space-between; margin-top:2px;"><span>${tag(A.seit)}</span><span>cumulative distributions per TCY ($)</span><span>${usd(A.usdJeTcy, 3)}</span></div>`;
+                })() : ''}
+              </div>`;
+            }
+            out += tile('m-tf-claim', 'Claimed', pct(geclaimtTcy, Z.summe), O ? `${usd(geclaimtTcy)} of ${usd(Z.summe)} · ${f(geclaimtAdr)} of ${f(Z.adressen)} addresses` : 'claim list not available');
+            out += tile('m-tf-open', 'Never claimed', O ? usd(O.tcy) : '—', O ? `${f(O.adressen)} addresses · ${pct(O.tcy, Z.summe)} of all TCY` : '');
+            out += tile('m-tf-stake', 'TCY staked', Z.gestakt ? pct(Z.gestakt.tcy, Z.umlauf || Z.summe) : '—', Z.gestakt ? `${f(Z.gestakt.tcy)} TCY · ${f(Z.gestakt.adressen)} stakers (native)` : '');
+            out += tile('m-tf-debt', 'Original debt', usd(Z.summe), `${f(Z.adressen)} affected addresses · 1 TCY per $ owed`);
+            if (O) {
+              const namen = ['< $100', '$100–1k', '$1k–10k', '$10k–100k', '$100k–1M', '> $1M'];
+              out += `<div class="tile wide"><div class="tile-label" style="margin-top:0; margin-bottom:10px;">Claimed by size of claim (addresses)</div>` +
+                Z.klassen.map(([n], i) => {
+                  const g = n - (O.klassen[i] ? O.klassen[i][0] : 0), q = n ? g / n : 0;
+                  return `<div class="depth-row"><div class="depth-label">${namen[i]}</div><div class="depth-bar-track"><div class="depth-bar-fill" style="width:${Math.round(q * 100)}%"></div></div><div style="text-align:right;">${Math.round(q * 100)} %</div><div style="text-align:right; color:var(--rw-text-tertiary, #888); font-size:11px;">${f(g)}/${f(n)}</div></div>`;
+                }).join('') + `</div>`;
+            }
+            out += `<div class="tile-hint" style="grid-column:1/-1;">Debt list at pause height ${f(RW_THORFI.pauseHoehe)} (via RUNE Tools / boone.tools). Value per TCY = RUNE distributed per staked TCY at each day’s price + today’s TCY price, measured on ${Z.referenzen || 0} claimant address${Z.referenzen === 1 ? '' : 'es'} whose stake never changed. Who sold TCY early locked in that price – not visible here.</div>`;
+            return out;
+          })()}
         </div>
         <div class="tile-hint" style="margin-top:8px;">As of ${String(markt.stand || '').replace('T', ' ').slice(0, 16)} UTC \u00b7 refreshed every 12\u201324 h \u00b7 exchanges and contracts count as single addresses.</div>`;
       })() : '<div class="tile-hint">Market data not available right now.</div>'}
