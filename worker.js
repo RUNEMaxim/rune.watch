@@ -3069,31 +3069,52 @@ async function rwThorfiSchritt(env) {
         if (!token) await rwThorfiSetze(env, 'claims_fertig', '1');
       }
     } catch (e) {}
-    // 2) Verkaeufe je THOR-Adresse: Swaps mit TCY als Eingang, Sends von TCY -- sofort, 4 parallel;
-    //    danach jede Adresse alle 7 Tage neu
-    const faellig = await env.DB.prepare(`SELECT DISTINCT c.thor FROM thorfi_claim c LEFT JOIN thorfi_adr a ON a.thor = c.thor
-      WHERE a.thor IS NULL OR a.geprueft < ? LIMIT 24`).bind(jetzt - 7 * 864e5).all();
-    const warte = [...(faellig.results || [])];
+    // 2) Verkaeufe je THOR-Adresse -- NUR wo heute weniger als 99 % der Forderung da ist (08.12.2026:
+    //    vorher wurden auch die Halter geprueft, die Verdachtsfaelle kamen kaum dran). Halter werden ohne
+    //    Abfrage als geprueft vermerkt (in 7 Tagen erneut). Ohne Asset-Filter (Midgard nahm "THOR.TCY"
+    //    vermutlich nicht an): alle Aktionen der Adresse, TCY-Abgaenge selbst herausgesucht.
+    const [stake, wallet, stcy] = await Promise.all([
+      fetchFromBases(getThornodeBases(), '/thorchain/tcy_stakers').then((st) => { const m = new Map(); for (const x of ((st && (st.tcy_stakers || st)) || [])) m.set(String(x.address || '').toLowerCase(), Number(x.amount || 0) / 1e8); return m; }).catch(() => null),
+      rwDenomBesitzer('tcy', 5).catch(() => null),
+      rwDenomBesitzer('x/staking-tcy', 3).catch(() => new Map()),
+    ]);
+    if (!stake || !wallet) throw new Error('Bestand nicht abrufbar');
+    const kand = await env.DB.prepare(`SELECT c.thor, SUM(c.tcy) AS tcy FROM thorfi_claim c LEFT JOIN thorfi_adr a ON a.thor = c.thor
+      WHERE a.thor IS NULL OR a.geprueft < ? GROUP BY c.thor LIMIT 600`).bind(jetzt - 7 * 864e5).all();
+    const halter = [], warte = [];
+    for (const r of (kand.results || [])) {
+      const c = Number(r.tcy) || 0, da = (stake.get(r.thor) || 0) + (wallet.get(r.thor) || 0) + (stcy.get(r.thor) || 0);
+      if (c > 0 && da >= 0.99 * c) halter.push(r.thor); else warte.push(r);
+    }
+    for (let i = 0; i < halter.length; i += 25) {
+      const teil = halter.slice(i, i + 25);
+      await env.DB.prepare('INSERT OR REPLACE INTO thorfi_adr (thor, verkauft, gesendet, geprueft) VALUES ' + teil.map(() => '(?, 0, 0, ?)').join(', ')).bind(...teil.flatMap((a) => [a, jetzt])).run();
+    }
+    let geprueft = 0, letzterFehler = null;
     const pruefe = async () => {
-      while (warte.length && Date.now() - t0 < BUDGET && fehler < 3) {
+      while (warte.length && Date.now() - t0 < BUDGET && fehler < 4) {
         const r = warte.shift();
         let verkauft = 0, gesendet = 0, token = null, ok = true;
-        for (let i = 0; i < 6; i++) {
-          let j; try { j = await fetchFromBases(M, `/actions?address=${r.thor}&asset=THOR.TCY&limit=50${token ? `&nextPageToken=${token}` : ''}`); } catch (e) { ok = false; fehler++; break; }
+        for (let i = 0; i < 8; i++) {
+          let j; try { j = await fetchFromBases(M, `/actions?address=${r.thor}&limit=50${token ? `&nextPageToken=${token}` : ''}`); }
+          catch (e) { ok = false; fehler++; letzterFehler = String(e && e.message || e).slice(0, 140); break; }
           for (const act of (j && j.actions) || []) {
             const vonMir = (act.in || []).filter((t) => String(t.address || '').toLowerCase() === r.thor);
             const raus = rwTcyMenge(vonMir);
             if (!raus) continue;
-            if (act.type === 'swap') verkauft += raus;
-            else if (act.type === 'send') gesendet += raus;
+            if (act.type === 'swap') verkauft += raus;       // ueber THORChain verkauft
+            else gesendet += raus;                           // verschickt, Vertrag (Rujira), LP ...
           }
           token = (j && j.meta && j.meta.nextPageToken) || null;
           if (!token) break;
         }
-        if (ok) await env.DB.prepare('INSERT OR REPLACE INTO thorfi_adr (thor, verkauft, gesendet, geprueft) VALUES (?, ?, ?, ?)').bind(r.thor, verkauft, gesendet, jetzt).run();
+        if (ok) { geprueft++; await env.DB.prepare('INSERT OR REPLACE INTO thorfi_adr (thor, verkauft, gesendet, geprueft) VALUES (?, ?, ?, ?)').bind(r.thor, verkauft, gesendet, jetzt).run(); }
       }
     };
     await Promise.all([pruefe(), pruefe(), pruefe(), pruefe()]);
+    await rwThorfiSetze(env, 'letzter_lauf', JSON.stringify({ at: jetzt, geprueft, halter: halter.length, offen: warte.length, fehler: letzterFehler }));
+  } catch (e) {
+    await rwThorfiSetze(env, 'letzter_lauf', JSON.stringify({ at: jetzt, fehler: String(e && e.message || e).slice(0, 140) })).catch(() => {});
   } finally {
     if (fehler >= 3) await rwThorfiSetze(env, 'pause_bis', Date.now() + 180000).catch(() => {});
     await rwThorfiSetze(env, 'sperre', 0).catch(() => {});
@@ -3131,6 +3152,7 @@ async function rwThorfiVerhalten(env, stake) {
   const claims = await env.DB.prepare('SELECT COUNT(*) AS n, COUNT(DISTINCT l1) AS l1 FROM thorfi_claim').first().catch(() => null);
   const fertig = !!(await rwThorfiState(env, 'claims_fertig'));
   const v = { claims: claims ? claims.n : 0, l1: claims ? claims.l1 : 0, thorAdressen: liste.length, claimsFertig: fertig };
+  try { v.lauf = JSON.parse(await rwThorfiState(env, 'letzter_lauf') || 'null'); } catch (e) {}
   if (!liste.length) return v;
   const wallet = await rwDenomBesitzer('tcy', 10);
   const stcy = await rwDenomBesitzer('x/staking-tcy', 5); // sTCY bei Rujira (falls der Token so heisst)
@@ -4121,7 +4143,7 @@ async function handleStats(request, env, ctx) {
                   <span style="font-size:13px;">${name}<br><span class="tile-hint" style="margin:0; font-size:11px;">${hilfe}</span></span>
                   <span style="font-weight:700; text-align:right;">${(K[k][0] / ges * 100).toFixed(0)} %</span>
                   <span class="tile-hint" style="margin:0; text-align:right; min-width:92px;">${f(K[k][0])} addr. · ${(K[k][1] / gesT * 100).toFixed(0)} % TCY</span></div>`).join('') +
-                `<div class="tile-hint">${f(V.thorAdressen)} receiving THOR addresses from ${f(V.claims)} claims (${f(V.l1)} L1 addresses)${V.claimsFertig ? '' : ' · still collecting claims…'}${V.stcyGefunden ? '' : ' · sTCY not found, Rujira holders count as “moved”'}</div></div>`;
+                `<div class="tile-hint">${f(V.thorAdressen)} receiving THOR addresses from ${f(V.claims)} claims (${f(V.l1)} L1 addresses)${V.claimsFertig ? '' : ' · still collecting claims…'}${V.stcyGefunden ? '' : ' · sTCY not found, Rujira holders count as “moved”'}${V.lauf ? `<br>Collector, last run ${new Date(V.lauf.at).toISOString().slice(11, 16)} UTC: ${V.lauf.geprueft != null ? f(V.lauf.geprueft) + ' addresses checked, ' + f(V.lauf.offen) + ' still waiting' : ''}${V.lauf.fehler ? ' · error: ' + String(V.lauf.fehler).replace(/[<>&]/g, '') : ''}` : ''}</div></div>`;
             } else {
               out += tile('m-tf-verh', 'What claimants did', V.claims ? f(V.claims) + ' claims' : '…', 'collector is reading all TCY claims from Midgard – first results in a few hours');
             }
