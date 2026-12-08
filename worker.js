@@ -3180,7 +3180,9 @@ async function handleStats(request, env, ctx) {
     // SCHNELL: vorhandenen Stand (auch aelteren) sofort zeigen; ist er aelter als 24 h oder fehlt, wird im
     // HINTERGRUND neu gerechnet (dauerte bisher 10-25 s im Seitenaufruf).
     if (c) markt = JSON.parse(c.v);
-    if (!c || Date.now() - c.at >= 24 * 3600e3) {
+    // Auch sofort neu rechnen, wenn der Stand noch aus der Zeit vor dem 08.12.2026 stammt (ohne
+    // bonder.eingetragen): sonst zaehlten rune.watch-Bonder und ihr Anteil noch Adressen mit 0 Bond.
+    if (!c || Date.now() - c.at >= 24 * 3600e3 || !(markt && markt.bonder && markt.bonder.eingetragen != null)) {
       const u = new URL(request.url); u.pathname = '/analyse/markt'; u.searchParams.set('neu', '1'); u.searchParams.set('format', 'json');
       const neu = handleMarkt(new Request(u.toString()), env).catch(() => null);
       if (ctx && ctx.waitUntil) ctx.waitUntil(neu);
