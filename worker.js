@@ -3080,7 +3080,7 @@ async function rwThorfiSchritt(env) {
     ]);
     if (!stake || !wallet) throw new Error('Bestand nicht abrufbar');
     const kand = await env.DB.prepare(`SELECT c.thor, SUM(c.tcy) AS tcy FROM thorfi_claim c LEFT JOIN thorfi_adr a ON a.thor = c.thor
-      WHERE a.thor IS NULL OR a.geprueft < ? GROUP BY c.thor LIMIT 600`).bind(jetzt - 7 * 864e5).all();
+      WHERE a.thor IS NULL OR a.geprueft < ? GROUP BY c.thor LIMIT 20000`).bind(jetzt - 7 * 864e5).all();
     const halter = [], warte = [];
     for (const r of (kand.results || [])) {
       const c = Number(r.tcy) || 0, da = (stake.get(r.thor) || 0) + (wallet.get(r.thor) || 0) + (stcy.get(r.thor) || 0);
