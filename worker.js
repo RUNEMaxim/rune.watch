@@ -8521,11 +8521,14 @@ async function kiTagesbericht(env) {
     const t = iv.map(x => ({ tag: new Date(Number(x.startTime) * 1000).toISOString().slice(0, 10), runeKursUSD: +Number(x.runePriceUSD).toFixed(4), volumenUSD: Math.round(Number(x.totalVolumeUSD) / 100), swaps: Number(x.totalCount) || 0 }));
     // totalVolumeUSD kommt in 1e2-Einheiten (Cent) -- nur abgeschlossene Tage
     fakten.thorchainTage = t.filter(x => x.tag < tag);
+    // 08.12.2026: Der Bericht nennt den SCHLUSSKURS des berichteten Tages (runePriceUSD eines
+    // Midgard-Tagesintervalls = Stand am Ende des Intervalls, 00:00 UTC), nicht mehr den Kurs im
+    // Moment, in dem die Meldung rausgeht (/stats). Sonst stand morgens ein Kurs im Bericht
+    // fuer gestern, der schon Stunden in den neuen Tag hineinreichte.
+    const T0 = fakten.thorchainTage, a0 = T0[T0.length - 1], b0 = T0[T0.length - 2];
+    if (a0) { fakten.berichtsTagUTC = a0.tag; fakten.runeSchlusskursUSD = a0.runeKursUSD; }
+    if (b0) fakten.runeSchlusskursVortagUSD = b0.runeKursUSD;
   } catch (e) { fakten.thorchainTage = 'nicht verfügbar'; }
-  try {
-    const st = await fetchFromBases(getMidgardBases(), '/stats');
-    if (st && Number(st.runePriceUSD) > 0) fakten.runeKursJetztUSD = +Number(st.runePriceUSD).toFixed(4);
-  } catch (e) {}
   try {
     const d = await env.DB.prepare('SELECT payload FROM dex_volume_cache WHERE id = 1').first();
     if (d && d.payload) { const p = JSON.parse(d.payload); const summe = (p.protocols || []).reduce((a, x) => a + (x.d1 || 0), 0);
@@ -8549,7 +8552,7 @@ async function kiTagesbericht(env) {
     let text = null;
     if (env.ANTHROPIC_API_KEY) {
       try {
-        text = await kiText(env, { maxTokens: 700, system: `Du schreibst den Tagesbericht von rune.watch zu THORChain. ${KI_GRUNDREGELN(de)} Aufbau: erste Zeile = eine Schlagzeile (max. 90 Zeichen, ohne Anführungszeichen). Danach 4 bis 6 kurze Punkte mit "• ": RUNE-Kurs und Volumen (Vergleich zum Vortag in %), Anteil im Cross-Chain-Vergleich, POL, angehaltene Chains, Bot-Signale und ihre Live-Quote. Rechne Prozentänderungen nur aus den gelieferten Zahlen. ${KI_GLOSSAR}`,
+        text = await kiText(env, { maxTokens: 700, system: `Du schreibst den Tagesbericht von rune.watch zu THORChain. ${KI_GRUNDREGELN(de)} Aufbau: erste Zeile = eine Schlagzeile (max. 90 Zeichen, ohne Anführungszeichen). Danach 4 bis 6 kurze Punkte mit "• ": RUNE-Schlusskurs des Berichtstags (runeSchlusskursUSD, Stand Tagesende 00:00 UTC; nenne keinen anderen Kurs) und Volumen (beides im Vergleich zum Vortag in %), Anteil im Cross-Chain-Vergleich, POL, angehaltene Chains, Bot-Signale und ihre Live-Quote. Rechne Prozentänderungen nur aus den gelieferten Zahlen. ${KI_GLOSSAR}`,
           nachrichten: [{ role: 'user', content: JSON.stringify(fakten).slice(0, 9000) }] });
       } catch (e) { text = null; bericht.fehler = String(e && e.message || e).slice(0, 160); }
     }
@@ -8557,8 +8560,8 @@ async function kiTagesbericht(env) {
       const T = Array.isArray(fakten.thorchainTage) ? fakten.thorchainTage : [], a = T[T.length - 1], b = T[T.length - 2];
       const pct = (x, y) => (x != null && y ? ((x / y - 1) * 100).toFixed(1) + ' %' : '–');
       text = de
-        ? `THORChain am ${a ? a.tag : tag}\n• RUNE: $${fakten.runeKursJetztUSD ?? (a ? a.runeKursUSD : '–')}\n• Volumen: $${a ? Math.round(a.volumenUSD / 1e6) + 'M' : '–'} (${pct(a && a.volumenUSD, b && b.volumenUSD)} zum Vortag)\n• Bot-Signale 24 h: ${(fakten.botSignaleLetzte24h || []).length}\n• Angehalten: ${(fakten.angehalteneChains || []).join(', ') || 'nichts'}`
-        : `THORChain on ${a ? a.tag : tag}\n• RUNE: $${fakten.runeKursJetztUSD ?? (a ? a.runeKursUSD : '–')}\n• Volume: $${a ? Math.round(a.volumenUSD / 1e6) + 'M' : '–'} (${pct(a && a.volumenUSD, b && b.volumenUSD)} vs. previous day)\n• Bot signals 24 h: ${(fakten.botSignaleLetzte24h || []).length}\n• Halted: ${(fakten.angehalteneChains || []).join(', ') || 'none'}`;
+        ? `THORChain am ${a ? a.tag : tag}\n• RUNE (Tagesschluss): $${a ? a.runeKursUSD : '–'} (${pct(a && a.runeKursUSD, b && b.runeKursUSD)} zum Vortag)\n• Volumen: $${a ? Math.round(a.volumenUSD / 1e6) + 'M' : '–'} (${pct(a && a.volumenUSD, b && b.volumenUSD)} zum Vortag)\n• Bot-Signale 24 h: ${(fakten.botSignaleLetzte24h || []).length}\n• Angehalten: ${(fakten.angehalteneChains || []).join(', ') || 'nichts'}`
+        : `THORChain on ${a ? a.tag : tag}\n• RUNE (daily close): $${a ? a.runeKursUSD : '–'} (${pct(a && a.runeKursUSD, b && b.runeKursUSD)} vs. previous day)\n• Volume: $${a ? Math.round(a.volumenUSD / 1e6) + 'M' : '–'} (${pct(a && a.volumenUSD, b && b.volumenUSD)} vs. previous day)\n• Bot signals 24 h: ${(fakten.botSignaleLetzte24h || []).length}\n• Halted: ${(fakten.angehalteneChains || []).join(', ') || 'none'}`;
     }
     bericht[de ? 'de' : 'en'] = text;
   }
