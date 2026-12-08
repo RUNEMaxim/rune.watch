@@ -3721,7 +3721,12 @@ async function handleStats(request, env, ctx) {
         const zeile = (l, n) => `<div class="depth-row"><div class="depth-label">${l}</div><div class="depth-bar-track"><div class="depth-bar-fill" style="width:${Math.round((n || 0) / maxK * 100)}%"></div></div><div style="text-align:right;">${f(n)}</div><div></div></div>`;
         return `<div class="grid">
           <div class="sec">Bonding</div>
-          ${tile('m-bonder', 'Bonders', f(b.adressen), 'addresses with bond > 0 RUNE, all nodes' + (b.eingetragen != null && b.eingetragen !== b.adressen ? ' · ' + f(b.eingetragen) + ' registered' : ''))}
+          ${(() => {
+            // Auch mit zwischengespeicherten Daten aus der Zeit vor dem 08.12.2026 richtig: dort stand
+            // die Zahl mit Bond > 0 schon in mitBondUeber0, "adressen" waren alle eingetragenen.
+            const neu = b.eingetragen != null, mit0 = neu ? b.adressen : (b.mitBondUeber0 != null ? b.mitBondUeber0 : b.adressen), reg = neu ? b.eingetragen : b.adressen;
+            return tile('m-bonder', 'Bonders', f(mit0), 'addresses with bond > 0 RUNE, all nodes' + (reg != null && reg !== mit0 ? ' · ' + f(reg) + ' registered' : ''));
+          })()}
           ${tile('m-rw', 'rune.watch bonders', f(rw.davonBonder), (rw.anteilAnBondern != null ? rw.anteilAnBondern + ' % of all bonders' : ''))}
           ${tile('m-bond', 'Share of total bond', rw.anteilAmBond != null ? rw.anteilAmBond + ' %' : '\u2014', f(rw.bondRUNE) + ' of ' + f(b.bondRUNE) + ' RUNE')}
           ${tile('m-ops', 'Node operators', f(nd.betreiber), f(nd.aktiv) + ' active of ' + f(nd.gesamt) + ' nodes')}
