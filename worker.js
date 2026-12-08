@@ -2813,11 +2813,16 @@ async function handleMarkt(request, env) {
       bonder.set(a, (bonder.get(a) || 0) + Number(pr.bond || 0) / E8);
     }
   }
+  // 08.12.2026: Als Bonder zaehlt nur, wer wirklich RUNE gebondet hat (Bond > 0), ueber alle Nodes.
+  // Eingetragene Bond Provider ohne Bond (leer oder schon abgezogen) fallen raus -- auch fuer die
+  // rune.watch-Bonder, ihren Anteil und die Groessenklassen. Die alte Zahl bleibt als "eingetragen".
+  const eingetragen = bonder.size;
+  for (const [a, v] of [...bonder]) if (!(v > 0)) bonder.delete(a);
   const klassen = { 'unter 1.000': 0, '1.000-10.000': 0, '10.000-100.000': 0, 'ueber 100.000': 0 };
   let bondSumme = 0;
   for (const v of bonder.values()) { bondSumme += v; if (v < 1000) klassen['unter 1.000']++; else if (v < 10000) klassen['1.000-10.000']++; else if (v < 100000) klassen['10.000-100.000']++; else klassen['ueber 100.000']++; }
   erg.nodes = { gesamt: Array.isArray(nodes) ? nodes.length : null, aktiv, betreiber: betreiber.size };
-  erg.bonder = { adressen: bonder.size, mitBondUeber0: [...bonder.values()].filter(v => v > 0).length, bondRUNE: Math.round(bondSumme), nachGroesse: klassen };
+  erg.bonder = { adressen: bonder.size, mitBondUeber0: bonder.size, eingetragen, bondRUNE: Math.round(bondSumme), nachGroesse: klassen };
 
   // 2) Besitzerlisten (mit Zeitlimit)
   const zaehleDenom = async (denom, minEinheiten, maxSeiten) => {
@@ -2891,7 +2896,8 @@ function marktAntwort(erg, url, env) {
   const zeilen = [
     ['Nodes (aktiv)', `${f(erg.nodes && erg.nodes.gesamt)} (${f(erg.nodes && erg.nodes.aktiv)})`],
     ['Node-Betreiber', f(erg.nodes && erg.nodes.betreiber)],
-    ['Bonder (Adressen)', f(erg.bonder && erg.bonder.adressen)],
+    ['Bonder (Adressen mit Bond > 0)', f(erg.bonder && erg.bonder.adressen)],
+    ['  eingetragen, inkl. 0 Bond', f(erg.bonder && erg.bonder.eingetragen)],
     ['  davon unter 1.000 RUNE', f(erg.bonder && erg.bonder.nachGroesse['unter 1.000'])],
     ['  1.000 - 10.000', f(erg.bonder && erg.bonder.nachGroesse['1.000-10.000'])],
     ['  10.000 - 100.000', f(erg.bonder && erg.bonder.nachGroesse['10.000-100.000'])],
@@ -3715,7 +3721,7 @@ async function handleStats(request, env, ctx) {
         const zeile = (l, n) => `<div class="depth-row"><div class="depth-label">${l}</div><div class="depth-bar-track"><div class="depth-bar-fill" style="width:${Math.round((n || 0) / maxK * 100)}%"></div></div><div style="text-align:right;">${f(n)}</div><div></div></div>`;
         return `<div class="grid">
           <div class="sec">Bonding</div>
-          ${tile('m-bonder', 'Bonders', f(b.adressen), 'bond provider addresses, all nodes')}
+          ${tile('m-bonder', 'Bonders', f(b.adressen), 'addresses with bond > 0 RUNE, all nodes' + (b.eingetragen != null && b.eingetragen !== b.adressen ? ' · ' + f(b.eingetragen) + ' registered' : ''))}
           ${tile('m-rw', 'rune.watch bonders', f(rw.davonBonder), (rw.anteilAnBondern != null ? rw.anteilAnBondern + ' % of all bonders' : ''))}
           ${tile('m-bond', 'Share of total bond', rw.anteilAmBond != null ? rw.anteilAmBond + ' %' : '\u2014', f(rw.bondRUNE) + ' of ' + f(b.bondRUNE) + ' RUNE')}
           ${tile('m-ops', 'Node operators', f(nd.betreiber), f(nd.aktiv) + ' active of ' + f(nd.gesamt) + ' nodes')}
