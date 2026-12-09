@@ -3875,20 +3875,6 @@ async function handleStats(request, env, ctx) {
             <details><summary>What is active / passive?</summary><div class="lang">Active = the user did something on a visible page within 5 minutes before the sync. Passive = tab open in the background, timers. Real power users have many active days.</div></details>
           </div>`;
         })()}
-        ${(() => {
-          const k = stats.kohorten;
-          if (!k || !k.length) return '';
-          const maxW = Math.max(...k.map(x => x.anteile.length));
-          const zelle = v => v == null ? '<td></td>' : `<td style="text-align:center; padding:4px 2px; border-radius:5px; background:rgba(255,255,255,${Math.max(0.05, v / 100 * 0.9)}); color:${v > 50 ? '#000000' : 'inherit'}; font-variant-numeric:tabular-nums;">${Math.round(v)}</td>`;
-          return `<div class="tile wide">
-            <div class="tile-label" style="margin-top:0; margin-bottom:10px;">Cohorts by first week</div>
-            <div style="overflow-x:auto;"><table style="border-collapse:separate; border-spacing:2px; width:100%; font-size:11px;">
-              <tr><th style="text-align:left; opacity:.6; font-weight:500;">week of</th><th style="opacity:.6; font-weight:500;">n</th>${Array.from({ length: maxW }, (_, i) => `<th style="opacity:.6; font-weight:500;">W${i}</th>`).join('')}</tr>
-              ${k.map(x => `<tr><td style="white-space:nowrap; padding-right:4px;">${(deDate(x.start) || '').replace(/ \d{4}$/, '')}</td><td style="text-align:center; opacity:.8;">${x.n}</td>${Array.from({ length: maxW }, (_, i) => zelle(x.anteile[i])).join('')}</tr>`).join('')}
-            </table></div>
-            <details><summary>How to read this</summary><div class="lang">Addresses grouped by the week of their first sync (n). W1, W2 … = share (%) of that group that synced again 1, 2 … weeks later. W0 is always 100.</div></details>
-          </div>`;
-        })()}
         <div class="sec">Technical · last 24h</div>
         <div class="tile">
           <div class="tile-label" style="margin-top:0">Sync requests</div>
