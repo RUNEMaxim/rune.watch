@@ -6736,6 +6736,25 @@ const RW_HAUPT = {
         const erg = await runebondEmpfehlungen(env).catch(e => ({ fehler: String(e && e.message || e) }));
         return json({ ergebnis: erg, beispiele: RB_PRUEF_BEISPIELE.slice(0, 12), apiSchluessel: !!env.RUNEBOND_API_KEY, affiliateVariable: String(env.RUNEBOND_AFFILIATE || '') }, env);
       }
+      if (url.pathname === '/mexc-ticker') {
+        // MEXC-Kurs (gewuenscht 10.12.2026: RUJI-Preis von MEXC). Ueber den Worker, weil MEXC im Browser an CORS
+        // scheitern kann. Nur Symbole aus Grossbuchstaben/Ziffern; 30 s im Cloudflare-Cache.
+        const sym = String(url.searchParams.get('symbol') || '').toUpperCase();
+        if (!/^[A-Z0-9]{3,20}$/.test(sym)) return json({ error: 'SYMBOL' }, env, 400);
+        const cache = caches.default, cKey = new Request('https://mexc-ticker.cache/' + sym);
+        let hit = await cache.match(cKey);
+        if (!hit) {
+          let r = null;
+          try { r = await fetch('https://api.mexc.com/api/v3/ticker/24hr?symbol=' + sym, { headers: { accept: 'application/json' } }); } catch (e) { r = null; }
+          if (!r || !r.ok) return json({ error: 'MEXC_' + (r ? r.status : 'NETZ') }, env, 502);
+          const j = await r.json().catch(() => null);
+          const last = parseFloat(j && j.lastPrice), open = parseFloat(j && j.openPrice);
+          if (!(last > 0)) return json({ error: 'MEXC_LEER' }, env, 502);
+          hit = new Response(JSON.stringify({ symbol: sym, last, open: open > 0 ? open : null, at: Date.now() }), { headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=30' } });
+          await cache.put(cKey, hit.clone());
+        }
+        return json(await hit.json(), env);
+      }
       if (url.pathname === '/rune-mcap') {
         // HISTORISCHE MARKETCAP (umlaufendes Angebot) von CoinGecko, ueber den Worker abgerufen: das Handy
         // scheiterte am Abruflimit der kostenlosen Schnittstelle. 6 h im Cloudflare-Cache. Optionaler
