@@ -6736,6 +6736,25 @@ const RW_HAUPT = {
         const erg = await runebondEmpfehlungen(env).catch(e => ({ fehler: String(e && e.message || e) }));
         return json({ ergebnis: erg, beispiele: RB_PRUEF_BEISPIELE.slice(0, 12), apiSchluessel: !!env.RUNEBOND_API_KEY, affiliateVariable: String(env.RUNEBOND_AFFILIATE || '') }, env);
       }
+      if (url.pathname === '/mexc-klines') {
+        // MEXC-Kerzen fuer den RUJI-Chart (10.12.2026), gleiches Format wie MEXC selbst. 2 min Cache.
+        const sym = String(url.searchParams.get('symbol') || '').toUpperCase();
+        const iv = String(url.searchParams.get('interval') || '1d');
+        const lim = Math.min(1000, Math.max(10, parseInt(url.searchParams.get('limit') || '500', 10) || 500));
+        if (!/^[A-Z0-9]{3,20}$/.test(sym) || !['15m', '60m', '4h', '1d', '1W', '1M'].includes(iv)) return json({ error: 'PARAM' }, env, 400);
+        const cache = caches.default, cKey = new Request(`https://mexc-klines.cache/${sym}/${iv}/${lim}`);
+        let hit = await cache.match(cKey);
+        if (!hit) {
+          let r = null;
+          try { r = await fetch(`https://api.mexc.com/api/v3/klines?symbol=${sym}&interval=${iv}&limit=${lim}`, { headers: { accept: 'application/json' } }); } catch (e) { r = null; }
+          if (!r || !r.ok) return json({ error: 'MEXC_' + (r ? r.status : 'NETZ') }, env, 502);
+          const j = await r.json().catch(() => null);
+          if (!Array.isArray(j) || !j.length) return json({ error: 'MEXC_LEER' }, env, 502);
+          hit = new Response(JSON.stringify(j), { headers: { 'content-type': 'application/json', 'cache-control': 'public, max-age=120' } });
+          await cache.put(cKey, hit.clone());
+        }
+        return json(await hit.json(), env);
+      }
       if (url.pathname === '/mexc-ticker') {
         // MEXC-Kurs (gewuenscht 10.12.2026: RUJI-Preis von MEXC). Ueber den Worker, weil MEXC im Browser an CORS
         // scheitern kann. Nur Symbole aus Grossbuchstaben/Ziffern; 30 s im Cloudflare-Cache.
