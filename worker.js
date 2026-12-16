@@ -2745,7 +2745,7 @@ async function handleIsOwner(request, env) {
 //   CREATE INDEX IF NOT EXISTS idx_outbound_clicks_day ON outbound_clicks(day);
 // Stand dieser Datei -- steht unten auf der Statistikseite, damit man sieht, ob der Deploy
 // wirklich live ist.
-const WORKER_VERSION = '2026-11-20-1355'; // bei jedem Worker-Update mitziehen (zeigt die Statistikseite unten an)
+const WORKER_VERSION = '2026-12-16-2235'; // bei jedem Worker-Update mitziehen (zeigt die Statistikseite unten an)
 const CLICK_TARGETS = new Set(['runebond']);
 const CLICK_QUELLEN = new Set(['banner', 'node', 'liste', 'karte', 'node-oben', 'frei', 'liste-fenster']);
 let klickSpalteGeprueft = false;
@@ -3485,6 +3485,20 @@ async function handleStats(request, env, ctx) {
         wochen: baue(d => woche(d), d => utcDayString(startMs + woche(d) * 7 * 86400000)),
         monate: baue(d => d.slice(0, 7), d => d.slice(0, 7)),
       };
+      // MONATLICH AKTIVE NUTZER (11.12.2026, gewuenscht: "wieviel aktive User pro Monat, Trend sehen"):
+      // fuer den laufenden Monat zusaetzlich der faire Vergleich "gleicher Zeitraum im Vormonat"
+      // (verschiedene Adressen an Tag 1..heute des Vormonats), weil ein halber Monat sonst immer verliert.
+      {
+        const dom = parseInt(heuteStr.slice(8, 10), 10), mk = heuteStr.slice(0, 7);
+        const vd = new Date(Date.UTC(+mk.slice(0, 4), +mk.slice(5, 7) - 2, 1)), vk = vd.toISOString().slice(0, 7);
+        const vorSet = new Set(), jetztSet = new Set();
+        for (const r of rows) {
+          if (r.day.slice(0, 7) === vk && parseInt(r.day.slice(8, 10), 10) <= dom) vorSet.add(r.address);
+          if (r.day.slice(0, 7) === mk) jetztSet.add(r.address);
+        }
+        const tageImMonat = new Date(Date.UTC(+mk.slice(0, 4), +mk.slice(5, 7), 0)).getUTCDate();
+        stats.mauLaufend = { monat: mk, bisher: jetztSet.size, vorGleich: vorSet.size, vorMonat: vk, tag: dom, tageImMonat };
+      }
     }
   } catch (e) { stats.kohorten = null; stats.verlauf = null; }
   // AKTIV/PASSIV (ab Einbau): aktive vs. passive Aufrufe, Adressen mit aktiven Tagen.
@@ -3744,6 +3758,61 @@ async function handleStats(request, env, ctx) {
         ${tile('active30', 'Monthly active', stats.activeLast30d, 'last 30 days' + (stats.stickiness30 != null ? ' · ' + stats.stickiness30 + '% on an average day' : ''))}
         ${tile('total', 'Addresses total', stats.totalUniqueAddressesEver, trackingHint)}
         <!-- 27.11.2026: Kacheln "Returning – all time" und "Retention rate" entfernt -- dieselben Zahlen wie "Usage depth >= 2 days" -->
+        ${(() => {
+          // MONTHLY ACTIVE USERS (11.12.2026): verschiedene Adressen je Kalendermonat als Balken (neu gruen, wiederkehrend grau),
+          // Trendlinie (lineare Regression ueber fertige Monate), laufender Monat blass mit fairem Vergleich zum Vormonat.
+          const V = stats.verlauf, L = stats.mauLaufend;
+          if (!V || !V.monate || !V.monate.length) return '';
+          const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+          const mK = s => MON[parseInt(s.slice(5, 7), 10) - 1], mL = s => mK(s) + ' ' + s.slice(0, 4);
+          // erster Monat zaehlt nicht in den Trend, wenn die Aufzeichnung mitten im Monat begann (17.08.2026)
+          const teil = stats.trackingSince && stats.trackingSince.slice(8, 10) !== '01' ? stats.trackingSince.slice(0, 7) : null;
+          const M = V.monate.slice(-18), n = M.length, fertig = M.filter(x => !x.laufend && x.start !== teil);
+          const pf = (a, b) => b == null || !(b > 0) ? '' : `<span style="color:${a >= b ? '#1ed760' : '#ff5c5c'}; font-size:11px; font-weight:600;"> ${a >= b ? '▲' : '▼'} ${Math.abs(Math.round((a - b) / b * 100))}%</span>`;
+          // Trend: Steigung pro Monat ueber die fertigen Monate (ab 3 Monaten)
+          let trend = null;
+          if (fertig.length >= 3) {
+            const xs = fertig.map((_, i) => i), ys = fertig.map(x => x.aktiv), mx = xs.reduce((a, b) => a + b, 0) / xs.length, my = ys.reduce((a, b) => a + b, 0) / ys.length;
+            const k = xs.reduce((s, x, i) => s + (x - mx) * (ys[i] - my), 0) / (xs.reduce((s, x) => s + (x - mx) * (x - mx), 0) || 1);
+            trend = { k, d: my - k * mx };
+          }
+          const B = 320, H = 150, oben = 16, unten = 18, max = Math.max(1, ...M.map(x => x.aktiv), trend ? trend.d + trend.k * (fertig.length - 1) : 0) * 1.08;
+          const bw = B / n, y = v => oben + (H - oben - unten) * (1 - v / max), y0 = y(0);
+          let svg = `<line x1="0" y1="${y0}" x2="${B}" y2="${y0}" stroke="#2a2a2a"/>`;
+          M.forEach((x, i) => {
+            const x0 = i * bw + bw * .16, w = bw * .68, yW = y(x.wieder), yA = y(x.aktiv), op = x.laufend ? ' opacity=".45"' : '';
+            svg += `<rect x="${x0.toFixed(1)}" y="${yW.toFixed(1)}" width="${w.toFixed(1)}" height="${Math.max(0, y0 - yW).toFixed(1)}" rx="2" fill="#5a5a5a"${op}/>`;
+            svg += `<rect x="${x0.toFixed(1)}" y="${yA.toFixed(1)}" width="${w.toFixed(1)}" height="${Math.max(0, yW - yA).toFixed(1)}" rx="2" fill="#1ed760"${op}/>`;
+            svg += `<text x="${(x0 + w / 2).toFixed(1)}" y="${(yA - 4).toFixed(1)}" font-size="${n > 12 ? 7.5 : 9}" font-weight="600" fill="${x.laufend ? '#8a8a8a' : '#e8e8e8'}" text-anchor="middle">${x.aktiv}</text>`;
+            if (n <= 12 || i % 2 === (n - 1) % 2) svg += `<text x="${(x0 + w / 2).toFixed(1)}" y="${H - 4}" font-size="8.5" fill="#8a8a8a" text-anchor="middle">${mK(x.start)}</text>`;
+          });
+          if (trend && fertig.length >= 3) {
+            // Trend in Monats-Index der fertigen Monate -> auf die Balkenpositionen abbilden
+            const i0 = M.indexOf(fertig[0]), xi = i => i * bw + bw / 2, last = n - 1, wert = i => Math.max(0, trend.d + trend.k * (i - i0));
+            svg += `<line x1="${xi(i0).toFixed(1)}" y1="${y(wert(i0)).toFixed(1)}" x2="${xi(last).toFixed(1)}" y2="${y(wert(last)).toFixed(1)}" stroke="#ffffff" stroke-width="1.4" stroke-dasharray="4 4" opacity=".55"/>`;
+          }
+          const lf = fertig[fertig.length - 1], vf = fertig[fertig.length - 2];
+          const lauf = M[n - 1] && M[n - 1].laufend ? M[n - 1] : null;
+          const kopf = `<div style="display:flex; gap:22px; flex-wrap:wrap; margin:0 0 12px;">
+              ${lf ? `<div><div class="tile-value" style="font-size:28px;">${lf.aktiv}${vf ? pf(lf.aktiv, vf.aktiv) : ''}</div><div class="tile-hint">active users · ${mL(lf.start)}${vf ? ' · ' + mL(vf.start) + ': ' + vf.aktiv : ''}</div></div>` : ''}
+              ${lauf && L ? `<div><div class="tile-value" style="font-size:28px;">${L.bisher}${pf(L.bisher, L.vorGleich)}</div><div class="tile-hint">${mL(lauf.start)} so far (day ${L.tag}/${L.tageImMonat}) · same days of ${mL(L.vorMonat + '-01')}: ${L.vorGleich}</div></div>` : ''}
+              ${trend ? `<div><div class="tile-value" style="font-size:28px; color:${trend.k >= 0 ? '#1ed760' : '#ff5c5c'};">${trend.k >= 0 ? '+' : '−'}${Math.abs(trend.k).toFixed(1)}</div><div class="tile-hint">trend · users per month (${fertig.length} full months)</div></div>` : ''}
+            </div>`;
+          const zeilen = M.map((x, i) => { const v = i ? M[i - 1] : null; return `<tr style="border-top:1px solid #242424;"><td style="padding:6px 4px; white-space:nowrap;">${mL(x.start)}${x.laufend ? ' <span style="opacity:.5">(so far)</span>' : x.start === teil ? ' <span style="opacity:.5">(from day ' + parseInt(stats.trackingSince.slice(8, 10), 10) + ')</span>' : ''}</td><td style="text-align:right; font-weight:600;">${x.aktiv}${x.laufend || (v && v.start === teil) ? '' : pf(x.aktiv, v && v.aktiv)}</td><td style="text-align:right;">${x.neu}</td><td style="text-align:right;">${x.wieder}</td><td style="text-align:right;">${x.aktiv && v && v.aktiv ? Math.round(x.wieder / v.aktiv * 100) + '%' : '–'}</td></tr>`; }).reverse().join('');
+          return `<div class="sec">Monthly active users</div>
+          <div class="tile wide">
+            ${kopf}
+            <svg viewBox="0 0 ${B} ${H}" width="100%" style="display:block; overflow:visible;">${svg}</svg>
+            <div style="display:flex; gap:14px; flex-wrap:wrap; font-size:11px; color:#9a9a9a; margin-top:8px;">
+              <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:#1ed760;margin-right:5px;"></span>new that month</span>
+              <span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:#5a5a5a;margin-right:5px;"></span>returning</span>
+              ${trend ? '<span><span style="display:inline-block;width:14px;border-top:1.5px dashed #bbb;margin-right:5px;vertical-align:middle;"></span>trend</span>' : ''}
+              <span style="opacity:.7">faded = current month${teil ? ' · ' + mK(teil + '-01') + ' counted from day ' + parseInt(stats.trackingSince.slice(8, 10), 10) + ', not in the trend' : ''}</span>
+            </div>
+            <details><summary>All months</summary><table style="width:100%; border-collapse:collapse; font-size:12px; font-variant-numeric:tabular-nums; margin-top:6px;"><tr style="opacity:.6; font-size:10.5px;"><th style="text-align:left; font-weight:500; padding:0 4px 4px;">month</th><th style="text-align:right; font-weight:500;">active</th><th style="text-align:right; font-weight:500;">new</th><th style="text-align:right; font-weight:500;">returning</th><th style="text-align:right; font-weight:500;">kept*</th></tr>${zeilen}</table><div class="tile-hint" style="margin-top:6px;">* returning users as a share of the previous month’s active users</div></details>
+            <details><summary>How it’s counted</summary><div class="lang">Active user = a THOR address that opened rune.watch at least once in that calendar month (each address once per month, no matter how often). Addresses on the exclude list are left out. The current month is compared with the same days of the previous month, so a half month doesn’t look like a drop. Trend = straight line through all finished months; the number is the average change in users per month.</div></details>
+          </div>`;
+        })()}
         ${(() => {
           // WACHSTUM v2 (27.11.2026, gewuenscht: "besser darstellen, man versteht wenig, vergangene Werte sehen"):
           // zwei einfache Diagramme (Ø aktiv pro Tag, neue Adressen), je eigene Skala, Zahl auf jedem Balken,
@@ -9078,6 +9147,11 @@ async function kiTagesbericht(env) {
         ? `THORChain am ${a ? a.tag : tag}\n• RUNE (Tagesschluss): $${a ? a.runeKursUSD : '–'} (${pct(a && a.runeKursUSD, b && b.runeKursUSD)} zum Vortag)\n• Volumen: $${a ? Math.round(a.volumenUSD / 1e6) + 'M' : '–'} (${pct(a && a.volumenUSD, b && b.volumenUSD)} zum Vortag)\n• Bot-Signale 24 h: ${(fakten.botSignaleLetzte24h || []).length}\n• Angehalten: ${(fakten.angehalteneChains || []).join(', ') || 'nichts'}`
         : `THORChain on ${a ? a.tag : tag}\n• RUNE (daily close): $${a ? a.runeKursUSD : '–'} (${pct(a && a.runeKursUSD, b && b.runeKursUSD)} vs. previous day)\n• Volume: $${a ? Math.round(a.volumenUSD / 1e6) + 'M' : '–'} (${pct(a && a.volumenUSD, b && b.volumenUSD)} vs. previous day)\n• Bot signals 24 h: ${(fakten.botSignaleLetzte24h || []).length}\n• Halted: ${(fakten.angehalteneChains || []).join(', ') || 'none'}`;
     }
+    // 11.12.2026: Festtagsgruss als letzte Zeile am 24.12. und 31.12. (Datum des Versandtags, UTC = morgens in DE)
+    const md = tag.slice(5);
+    const gruss = md === '12-24' ? (de ? '🎄 Frohe Weihnachten von rune.watch!' : '🎄 Merry Christmas from rune.watch!')
+      : md === '12-31' ? (de ? '🥂 Guten Rutsch ins neue Jahr, wir sehen uns ' + (Number(tag.slice(0, 4)) + 1) + '!' : '🥂 Happy New Year’s Eve, see you in ' + (Number(tag.slice(0, 4)) + 1) + '!') : null;
+    if (gruss) text = String(text).trimEnd() + '\n\n' + gruss;
     bericht[de ? 'de' : 'en'] = text;
   }
   await env.DB.prepare('INSERT OR REPLACE INTO bot_status (k, v) VALUES (?, ?)').bind('ki:bericht', JSON.stringify(bericht)).run();
@@ -10325,6 +10399,13 @@ async function pushEinAbo(env, row, nodes, churnH, preis, heute, abst, stau, ges
     if (alt) {
       let rewardSumme = 0;
       const churnNeu = !!(churnH && churnMax && Number(churnH) > churnMax); // nur echte, NEUE Churns
+      // CHURN BLEIBT OFFEN (gemeldet 16.12.2026: "Churn erfolgt, aber noch keine Push"): Bisher zaehlte nur der
+      // EINE Lauf, in dem der neue Churn auftauchte. War der Bond da noch nicht erhoeht (Server mit aelterem Stand,
+      // Reward ein paar Bloecke spaeter) oder die Historie noch leer, ging die Meldung verloren -- der spaetere
+      // Zuwachs wurde als eigene Einzahlung still uebernommen. Jetzt bleibt der Churn bis zu 6 Stunden offen;
+      // Zuwachs aktiver Nodes in dieser Zeit zaehlt zu seinem Reward, und gemeldet wird, sobald es eine Summe gibt.
+      let offen = z.churnOffen && !z.churnOffen.gemeldet && Date.now() - (Number(z.churnOffen.t) || 0) < 6 * 3600e3 ? z.churnOffen : null;
+      if (churnNeu) offen = z.churnOffen = { h: String(churnH), t: Date.now(), summe: 0, gemeldet: false, ref: 0 };
       for (const [na, v] of Object.entries(neu)) {
         const a = alt[na];
         if (!a) continue;
@@ -10342,6 +10423,12 @@ async function pushEinAbo(env, row, nodes, churnH, preis, heute, abst, stau, ges
         // Ein echter Slash senkt auch den Gesamt-Bond der Node (mindestens um unseren Anteil).
         const nodeSank = a.tb > 0 && v.tb > 0 ? (a.tb - v.tb) >= Math.max(0.5, -delta * 0.9) : false;
         if (churnNeu && delta > 0) rewardSumme += delta;
+        // Nachzuegler-Reward zum offenen Churn (siehe oben): zaehlen, neuer Wert wird Basis.
+        if (!churnNeu && offen && delta > 0.01 && a.s === 'Active' && v.s === 'Active') {
+          offen.summe = (Number(offen.summe) || 0) + delta;
+          if (z.rewardKandidat) delete z.rewardKandidat[na];
+          continue;
+        }
         // Zuwachs OHNE erkannten Churn: bis zu 2 Stunden als Kandidat halten (alte Werte bleiben
         // die Basis). Kommt der Churn in dieser Zeit, zaehlt der Zuwachs als Reward; sonst war es
         // eine eigene Einzahlung und wird still uebernommen.
@@ -10379,22 +10466,25 @@ async function pushEinAbo(env, row, nodes, churnH, preis, heute, abst, stau, ges
       // BETRAG AUS DER REWARD-HISTORIE (dieselbe Quelle wie die App): Fuer genau diesen Churn die Rewards
       // deiner Adressen nachladen und summieren. Gibt es dort Zeilen fuer den Churn, gilt deren Summe
       // (auch 0 -> keine Meldung); sonst bleibt der Bond-Zuwachs als Rueckfall.
-      if (p.churn && rewardSumme > 0.01 && churnNeu) {
+      // 16.12.2026: Reward-Push fuer den offenen Churn (siehe "CHURN BLEIBT OFFEN").
+      // Gemeldet wird SOFORT mit dem Bond-Zuwachs ("3-5 min verzoegert" gemeldet: vorher wurde erst die
+      // Historie jeder Adresse ueber Midgard nachgeladen, das den Churn oft erst Minuten spaeter kennt).
+      // Liegt die Historie fuer diesen Churn schon vor, gilt deren Summe (ohne eigene Einzahlungen).
+      if (offen) {
+        if (churnNeu) offen.summe = rewardSumme;
+        rewardSumme = Number(offen.summe) || 0;
         try {
           const adrListe = adr.filter(a => isValidThorAddress(a)).slice(0, 10);
-          for (const a of adrListe) {
-            const tr = await env.DB.prepare('SELECT * FROM tracked_addresses WHERE bond_address = ?').bind(a).first().catch(() => null);
-            if (tr) { try { await refreshOneAddress(env, tr, Date.now()); } catch (e) {} }
-          }
           if (adrListe.length) {
             const platz = adrListe.map(() => '?').join(',');
             const r2 = await env.DB.prepare(`SELECT COUNT(*) AS n, SUM(reward_amount) AS s FROM bond_history_rows WHERE bond_address IN (${platz}) AND churn_height = ? AND reward_amount IS NOT NULL`)
-              .bind(...adrListe, Number(churnH)).first();
-            if (r2 && r2.n > 0) rewardSumme = Number(r2.s) || 0;
+              .bind(...adrListe, Number(offen.h)).first();
+            if (r2 && r2.n > 0 && Number(r2.s) > 0.01) rewardSumme = Number(r2.s);
           }
         } catch (e) { console.warn('[push] Reward aus Historie:', e?.message || e); }
-      }
-      if (p.churn && rewardSumme > 0.01) meldungen.push({ titel: '+' + runeTxt(rewardSumme) + ' RUNE' + (preis ? ' \u00b7 $' + (rewardSumme * preis).toFixed(2) : ''), text: (de ? 'Churn erfolgreich \u2013 deine neuen Bond-Rewards' : 'Churn done \u2013 your new bond rewards') + vultisigHinweis(de, 'bond'), tag: 'rw-churn-' + churnH });
+        if (rewardSumme > 0.01) offen.gemeldet = true;
+      } else rewardSumme = 0;
+      if (p.churn && rewardSumme > 0.01) meldungen.push({ titel: '+' + runeTxt(rewardSumme) + ' RUNE' + (preis ? ' \u00b7 $' + (rewardSumme * preis).toFixed(2) : ''), text: (de ? 'Churn erfolgreich \u2013 deine neuen Bond-Rewards' : 'Churn done \u2013 your new bond rewards') + vultisigHinweis(de, 'bond'), tag: 'rw-churn-' + (offen ? offen.h : churnH) });
     }
     // WOCHEN-REVIEW (gewuenscht): Rewards der Woche mitzaehlen und montags um 8:00 UTC eine
     // Zusammenfassung schicken -- Rewards in RUNE und $, Zahl der Churns, aktueller Bond, RUNE-Kurs
