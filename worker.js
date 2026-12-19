@@ -209,12 +209,18 @@ async function handleBonderZahl(request, env) {
 // Swap-Aktionen von Midgard gelesen (bis zur letzten bekannten), zusaetzlich rueckwaerts bis 30 Tage nachgeholt.
 // Gespeichert je Swap (Tx-ID, Zeit, USD, memoless ja/nein), 35 Tage.
 const RW_MEMOLESS_RE = /^\s*(r|ref|reference)\s*:\s*\d{1,8}\s*$/i;
+// 19.12.2026 (D1-Rechnung: 42 Mrd. gelesene Zeilen, >50 % durch Memoless-Abfragen): Index (ml, at), damit
+// "WHERE ml = -1 ..." (jede Minute im Cron) und "GROUP BY ml" nicht mehr die ganze Tabelle lesen.
+let RW_MEMOLESS_TABELLE_OK = false, RW_MEMOLESS_WEG = false;
 async function rwMemolessTabelle(env) {
+  if (RW_MEMOLESS_TABELLE_OK) return;
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS memoless_swaps (txid TEXT PRIMARY KEY, at INTEGER, usd REAL, ml INTEGER, asset TEXT)').run();
   await env.DB.prepare('CREATE INDEX IF NOT EXISTS memoless_swaps_at ON memoless_swaps (at)').run();
+  await env.DB.prepare('CREATE INDEX IF NOT EXISTS memoless_swaps_ml_at ON memoless_swaps (ml, at)').run();
   await env.DB.prepare('CREATE TABLE IF NOT EXISTS memoless_status (k TEXT PRIMARY KEY, v TEXT)').run();
   try { await env.DB.prepare('ALTER TABLE memoless_swaps ADD COLUMN menge TEXT').run(); } catch (e) {}
   try { await env.DB.prepare('ALTER TABLE memoless_swaps ADD COLUMN memo TEXT').run(); } catch (e) {}
+  RW_MEMOLESS_TABELLE_OK = true;
 }
 // Prueft offene L1-Swaps (ml = -1): memoless, wenn
 //  a) das beobachtete Eingangs-Memo bei THORNode leer ist oder nur eine Referenz (R:12345) enthaelt, oder
@@ -354,6 +360,13 @@ async function rwMemolessStand(env) {
   if (RW_MEMOLESS_CACHE && Date.now() - RW_MEMOLESS_CACHE.t < 60000) return RW_MEMOLESS_CACHE.v;
   if (!env.DB) return { fehler: 'keine DB' };
   await rwMemolessTabelle(env);
+  // 19.12.2026: Ergebnis 15 min in D1 zwischenspeichern (1 Zeile lesen statt ~8 Abfragen ueber 30 Tage Swaps).
+  // Der 60-s-Cache oben galt nur je Worker-Instanz; jede neue Instanz rechnete alles neu (Hauptkosten der D1-Rechnung).
+  try {
+    const c = await env.DB.prepare("SELECT v FROM memoless_status WHERE k = 'stand_cache'").first();
+    const cv = c && c.v ? JSON.parse(c.v) : null;
+    if (cv && cv.t && Date.now() - cv.t < 15 * 60000) { RW_MEMOLESS_CACHE = { t: Date.now(), v: cv }; return cv; }
+  } catch (e) {}
   const pSeitF = Number((await env.DB.prepare("SELECT v FROM memoless_status WHERE k = 'pruef_seit'").first() || {}).v) || 0;
   const jetzt = Date.now(), fenster = async ms => {
     // Anteil nur ueber den Zeitraum, in dem wirklich geprueft wurde (seit pruef_seit)
@@ -368,7 +381,7 @@ async function rwMemolessStand(env) {
   let diag = null;
   try {
     const zR = await env.DB.prepare('SELECT ml, COUNT(*) AS n FROM memoless_swaps GROUP BY ml').all();
-    const sR = await env.DB.prepare('SELECT k, v FROM memoless_status').all();
+    const sR = await env.DB.prepare("SELECT k, v FROM memoless_status WHERE k != 'stand_cache'").all();
     const st = {}; for (const x of (sR && sR.results) || []) st[x.k] = x.k === 'diag' ? (() => { try { return JSON.parse(x.v); } catch (e) { return x.v; } })() : x.v;
     diag = { version: 'memoless-v3', zaehler: (zR && zR.results) || [], status: st };
   } catch (e) { diag = { fehler: String(e && e.message || e) }; }
@@ -377,6 +390,7 @@ async function rwMemolessStand(env) {
     tage: (tageR && tageR.results || []).map(x => ({ tag: x.tag, usd: Number(x.usd) || 0, n: Number(x.n) || 0, allusd: Number(x.allusd) || 0 })),
     assets: (assetsR && assetsR.results || []).map(x => ({ asset: x.asset, usd: Number(x.usd) || 0, n: Number(x.n) || 0 })) };
   RW_MEMOLESS_CACHE = { t: jetzt, v };
+  try { await env.DB.prepare('INSERT OR REPLACE INTO memoless_status (k, v) VALUES (?, ?)').bind('stand_cache', JSON.stringify(v)).run(); } catch (e) {}
   return v;
 }
 // 01.12.2026 (gewuenscht: Monatsreport): Bonder zum Monatsschluss = Stand am 1. des Monats 00:00 UTC (Archiv-Blockhoehe)
@@ -2745,7 +2759,7 @@ async function handleIsOwner(request, env) {
 //   CREATE INDEX IF NOT EXISTS idx_outbound_clicks_day ON outbound_clicks(day);
 // Stand dieser Datei -- steht unten auf der Statistikseite, damit man sieht, ob der Deploy
 // wirklich live ist.
-const WORKER_VERSION = '2026-12-16-2235'; // bei jedem Worker-Update mitziehen (zeigt die Statistikseite unten an)
+const WORKER_VERSION = '2026-12-19-0945'; // bei jedem Worker-Update mitziehen (zeigt die Statistikseite unten an)
 const CLICK_TARGETS = new Set(['runebond']);
 const CLICK_QUELLEN = new Set(['banner', 'node', 'liste', 'karte', 'node-oben', 'frei', 'liste-fenster']);
 let klickSpalteGeprueft = false;
@@ -7015,7 +7029,7 @@ const RW_HAUPT = {
         return await handleBonderZahl(request, env);
       }
       if (url.pathname === '/memoless') {
-        return json(await rwMemolessStand(env), env);
+        return json({ entfernt: true }, env); // 19.12.2026: Statistik entfernt; alte App-Versionen zeigen dann nichts an
       }
       if (url.pathname === '/rw-apy') {
         return await handleRwApy(request, env);
@@ -17302,7 +17316,8 @@ export default {
     const min = new Date().getUTCHours() * 60 + new Date().getUTCMinutes();
     try { ctx.waitUntil(rwVolSchritt(env).catch(() => {})); } catch (e) {}
     try { ctx.waitUntil(rwBonderWocheSchritt(env).catch(() => {})); } catch (e) {}
-    try { ctx.waitUntil(rwMemolessSchritt(env).catch(e => console.warn('[memoless]', e && e.message || e))); } catch (e) {}
+    // 19.12.2026 (gewuenscht): Memoless-Statistik entfernt (Hauptkosten der D1-Rechnung). Sammeln aus, Tabelle einmal je Instanz loeschen.
+    if (!RW_MEMOLESS_WEG && env.DB) { RW_MEMOLESS_WEG = true; try { ctx.waitUntil(env.DB.prepare('DROP TABLE IF EXISTS memoless_swaps').run().then(() => env.DB.prepare('DROP TABLE IF EXISTS memoless_status').run()).catch(() => {})); } catch (e) {} }
     try { ctx.waitUntil(rwThorfiSchritt(env).catch(e => console.warn('[thorfi]', e && e.message || e))); } catch (e) {}
     if (min > 90 && min < 1430) { try { ctx.waitUntil(rwT3Schritt(env).catch(() => {})); } catch (e) {} }
     return haupt;
